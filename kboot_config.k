@@ -20,10 +20,42 @@ struct ConfigEntry {
 root struct Config {
     entries: ConfigEntry[>..<] = [],
     arena: u8[>..] = [],
+    index: i64[>..<] = [],
 }
 
 fn clip127(s: const u8[:]) -> const u8[:] {
     return if s.len > 127 { s[..127] } else { s };
+}
+
+fn config_reindex(cfg: Config&, new_cap: i64) {
+    cfg.index.clear();
+    cfg.index.resize(new_cap, 0);
+    let mask = new_cap - 1;
+    for i in cfg.entries.len {
+        var slot = (hash(cfg.entries[i].key[..]) & (mask as u64)) as i64;
+        while cfg.index[slot] != 0 {
+            slot = (slot + 1) & mask;
+        }
+        cfg.index[slot] = i + 1;
+    }
+}
+
+fn config_find_idx(cfg: const Config&, key: const u8[:]) -> i64 {
+    if cfg.index.len == 0 {
+        for i in cfg.entries.len {
+            if cfg.entries[i].key[..] == key { return i; }
+        }
+        return -1;
+    }
+    let mask = cfg.index.len - 1;
+    var slot = (hash(key) & (mask as u64)) as i64;
+    loop {
+        let v = cfg.index[slot];
+        if v == 0 { return -1; }
+        let idx = v - 1;
+        if cfg.entries[idx].key[..] == key { return idx; }
+        slot = (slot + 1) & mask;
+    }
 }
 
 fn config_set(cfg: Config&, key: const u8[:], value: const u8[:]) {
@@ -31,25 +63,34 @@ fn config_set(cfg: Config&, key: const u8[:], value: const u8[:]) {
     if k.len == 0 { return; }
     let off = cfg.arena.len;
     cfg.arena.append(value);
-    for i in cfg.entries.len {
-        if cfg.entries[i].key[..] == k {
-            cfg.entries[i].val_off = off;
-            cfg.entries[i].val_len = value.len;
-            return;
-        }
+    let existing = config_find_idx(cfg, k);
+    if existing >= 0 {
+        cfg.entries[existing].val_off = off;
+        cfg.entries[existing].val_len = value.len;
+        return;
     }
+    let new_idx = cfg.entries.len;
     cfg.entries.push(ConfigEntry { key: k, val_off: off, val_len: value.len });
+    if cfg.index.len == 0 {
+        config_reindex(cfg, 16);
+    } else if (cfg.entries.len * 3) >= (cfg.index.len * 2) {
+        config_reindex(cfg, cfg.index.len * 2);
+    } else {
+        let mask = cfg.index.len - 1;
+        var slot = (hash(k) & (mask as u64)) as i64;
+        while cfg.index[slot] != 0 {
+            slot = (slot + 1) & mask;
+        }
+        cfg.index[slot] = new_idx + 1;
+    }
 }
 
 fn config_lookup_local(cfg: const Config&, key: const u8[:], out: u8[>..]&) -> bool {
-    for i in cfg.entries.len {
-        if cfg.entries[i].key[..] == key {
-            let e = cfg.entries[i];
-            out.append(cfg.arena[e.val_off..e.val_off + e.val_len]);
-            return true;
-        }
-    }
-    return false;
+    let idx = config_find_idx(cfg, key);
+    if idx < 0 { return false; }
+    let e = cfg.entries[idx];
+    out.append(cfg.arena[e.val_off..e.val_off + e.val_len]);
+    return true;
 }
 
 // Parse .env text: supports comments (#), `export KEY=VAL`, single & double quotes.
@@ -160,34 +201,50 @@ fn is_token_char(c: u8) -> bool {
            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
 }
 
-// Mask common credential prefixes (sk-, ks_, oa_, ghp_, Bearer ) in log strings.
+// Mask common credential prefixes (sk-, ks_, oa_, ghp_, Bearer , JWT eyJ) in log strings.
+// Fast-path: scans in bulk and copies unchanged input in a single append when clean.
 fn redact_secrets(input: const u8[:], out: u8[>..]&) {
     var i: i64 = 0;
+    var clean_start: i64 = 0;
     while i < input.len {
-        let rem = input[i..];
+        let c = input[i];
         var matched_prefix: i64 = 0;
-        if starts_with(rem, "Bearer ") { matched_prefix = 7; }
-        else if starts_with(rem, "sk-") { matched_prefix = 3; }
-        else if starts_with(rem, "ks_") { matched_prefix = 3; }
-        else if starts_with(rem, "oa_") { matched_prefix = 3; }
-        else if starts_with(rem, "ghp_") { matched_prefix = 4; }
-        else if starts_with(rem, "eyJ") && rem.len >= 20 { matched_prefix = 3; }
+        var is_bearer = false;
+        if c == 'B' && i + 7 <= input.len && input[i..i + 7] == "Bearer " {
+            matched_prefix = 7;
+            is_bearer = true;
+        } else if c == 's' && i + 3 <= input.len && input[i + 1] == 'k' && input[i + 2] == '-' {
+            matched_prefix = 3;
+        } else if c == 'k' && i + 3 <= input.len && input[i + 1] == 's' && input[i + 2] == '_' {
+            matched_prefix = 3;
+        } else if c == 'o' && i + 3 <= input.len && input[i + 1] == 'a' && input[i + 2] == '_' {
+            matched_prefix = 3;
+        } else if c == 'g' && i + 4 <= input.len && input[i..i + 4] == "ghp_" {
+            matched_prefix = 4;
+        } else if c == 'e' && i + 20 <= input.len && input[i + 1] == 'y' && input[i + 2] == 'J' {
+            matched_prefix = 3;
+        }
 
         if matched_prefix > 0 {
-            if starts_with(rem, "Bearer ") {
+            if i > clean_start {
+                out.append(input[clean_start..i]);
+            }
+            if is_bearer {
                 out.append("Bearer [REDACTED]");
-                i += 7;
             } else {
                 out.append("[REDACTED]");
-                i += matched_prefix;
             }
+            i += matched_prefix;
             while i < input.len && is_token_char(input[i]) {
                 i += 1;
             }
+            clean_start = i;
             continue;
         }
-        out.push(input[i]);
         i += 1;
+    }
+    if clean_start < input.len {
+        out.append(input[clean_start..]);
     }
 }
 
@@ -237,55 +294,114 @@ fn log_emit(l: const Logger&, level: i32, msg: const u8[:], trace_id: const u8[:
 }
 
 // ---------------------------------------------------------------------------
-// Metrics Registry (Counters & Gauges + Prometheus Exposition)
+// Metrics Registry (O(1) Hash-Indexed Counters, Gauges & Latency Summaries)
 // ---------------------------------------------------------------------------
 
 struct MetricPoint {
     name: u8[..63] = "",
     kind: u8[..15] = "counter",
     value: i64 = 0,
+    count: i64 = 0,
+    max_val: i64 = 0,
 }
 
 root struct Metrics {
     points: MetricPoint[>..<] = [],
+    index: i64[>..<] = [],
+}
+
+fn metrics_reindex(m: Metrics&, new_cap: i64) {
+    m.index.clear();
+    m.index.resize(new_cap, 0);
+    let mask = new_cap - 1;
+    for i in m.points.len {
+        var slot = (hash(m.points[i].name[..]) & (mask as u64)) as i64;
+        while m.index[slot] != 0 {
+            slot = (slot + 1) & mask;
+        }
+        m.index[slot] = i + 1;
+    }
+}
+
+fn metrics_find_idx(m: const Metrics&, name: const u8[:]) -> i64 {
+    if m.index.len == 0 {
+        for i in m.points.len {
+            if m.points[i].name[..] == name { return i; }
+        }
+        return -1;
+    }
+    let mask = m.index.len - 1;
+    var slot = (hash(name) & (mask as u64)) as i64;
+    loop {
+        let v = m.index[slot];
+        if v == 0 { return -1; }
+        let idx = v - 1;
+        if m.points[idx].name[..] == name { return idx; }
+        slot = (slot + 1) & mask;
+    }
+}
+
+fn metrics_ensure_idx(m: Metrics&, k: const u8[:], kind: const u8[:]) -> i64 {
+    let existing = metrics_find_idx(m, k);
+    if existing >= 0 { return existing; }
+    let idx = m.points.len;
+    m.points.push(MetricPoint { name: k, kind: kind, value: 0, count: 0, max_val: 0 });
+    if m.index.len == 0 {
+        metrics_reindex(m, 32);
+    } else if (m.points.len * 3) >= (m.index.len * 2) {
+        metrics_reindex(m, m.index.len * 2);
+    } else {
+        let mask = m.index.len - 1;
+        var slot = (hash(k) & (mask as u64)) as i64;
+        while m.index[slot] != 0 {
+            slot = (slot + 1) & mask;
+        }
+        m.index[slot] = idx + 1;
+    }
+    return idx;
 }
 
 fn metric_inc(m: Metrics&, name: const u8[:], delta: i64) {
     let k = if name.len > 63 { name[..63] } else { name };
-    for i in m.points.len {
-        if m.points[i].name[..] == k {
-            m.points[i].value += delta;
-            return;
-        }
-    }
-    m.points.push(MetricPoint { name: k, kind: "counter", value: delta });
+    let idx = metrics_ensure_idx(m, k, "counter");
+    m.points[idx].value += delta;
 }
 
 fn metric_set(m: Metrics&, name: const u8[:], val: i64) {
     let k = if name.len > 63 { name[..63] } else { name };
-    for i in m.points.len {
-        if m.points[i].name[..] == k {
-            m.points[i].value = val;
-            m.points[i].kind = "gauge";
-            return;
-        }
+    let idx = metrics_ensure_idx(m, k, "gauge");
+    m.points[idx].value = val;
+    m.points[idx].kind = "gauge";
+}
+
+// Observe a latency/size sample (e.g. microseconds) into a Prometheus summary metric.
+fn metric_observe(m: Metrics&, name: const u8[:], sample: i64) {
+    let k = if name.len > 63 { name[..63] } else { name };
+    let idx = metrics_ensure_idx(m, k, "summary");
+    m.points[idx].kind = "summary";
+    m.points[idx].value += sample;
+    m.points[idx].count += 1;
+    if sample > m.points[idx].max_val {
+        m.points[idx].max_val = sample;
     }
-    m.points.push(MetricPoint { name: k, kind: "gauge", value: val });
 }
 
 fn metric_get(m: const Metrics&, name: const u8[:]) -> i64 {
-    for i in m.points.len {
-        if m.points[i].name[..] == name {
-            return m.points[i].value;
-        }
-    }
-    return 0;
+    let idx = metrics_find_idx(m, name);
+    return if idx >= 0 { m.points[idx].value } else { 0 };
 }
 
 fn metrics_render_prometheus(m: const Metrics&, out: u8[>..]&) {
     for i in m.points.len {
         let p = m.points[i];
-        format(out, "# TYPE ", p.name[..], " ", p.kind[..], "\n");
-        format(out, p.name[..], " ", p.value, "\n");
+        if p.kind[..] == "summary" {
+            format(out, "# TYPE ", p.name[..], " summary\n");
+            format(out, p.name[..], "_sum ", p.value, "\n");
+            format(out, p.name[..], "_count ", p.count, "\n");
+            format(out, p.name[..], "_max ", p.max_val, "\n");
+        } else {
+            format(out, "# TYPE ", p.name[..], " ", p.kind[..], "\n");
+            format(out, p.name[..], " ", p.value, "\n");
+        }
     }
 }
