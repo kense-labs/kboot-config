@@ -42,5 +42,26 @@ fn main() {
     kboot_config::metrics_render_prometheus(metrics, prom);
     assert(find(prom, "http_requests_total 5") >= 0);
     assert(find(prom, "active_sse_streams 12") >= 0);
+
+    // Enterprise fail-fast ConfigReport & Prometheus LatencyHistogram
+    var rep = kboot_config::ConfigReport { .. };
+    var out_v: u8[>..] = [];
+    assert(!kboot_config::config_require(cfg, "KBOOT_MISSING_A", rep, out_v));
+    assert(!kboot_config::config_require(cfg, "KBOOT_MISSING_B", rep, out_v));
+    assert(!kboot_config::config_report_ok(rep) && rep.missing.len == 2);
+    var rep_txt: u8[>..] = [];
+    kboot_config::config_report_format(rep, rep_txt);
+    assert(find(rep_txt, "KBOOT_MISSING_A") >= 0 && find(rep_txt, "KBOOT_MISSING_B") >= 0);
+
+    var hist = kboot_config::LatencyHistogram { .. };
+    kboot_config::hist_observe_us(hist, 80);
+    kboot_config::hist_observe_us(hist, 600);
+    kboot_config::hist_observe_us(hist, 12000);
+    var hprom: u8[>..] = [];
+    kboot_config::hist_render_prometheus(hist, "http_request_duration_us", hprom);
+    assert(find(hprom, "http_request_duration_us_bucket{le=\"100\"} 1") >= 0);
+    assert(find(hprom, "http_request_duration_us_bucket{le=\"+Inf\"} 3") >= 0);
+    assert(find(hprom, "http_request_duration_us_count 3") >= 0);
+
     print("kboot_config tests passed");
 }

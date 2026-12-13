@@ -187,6 +187,35 @@ fn config_get_bool(cfg: const Config&, key: const u8[:], default_val: bool) -> b
     return default_val;
 }
 
+// Enterprise Fail-Fast Boot Config Validation (collects all missing required env vars before aborting).
+root struct ConfigReport {
+    missing: u8[..63][>..<] = [],
+}
+
+fn config_require(cfg: const Config&, key: const u8[:], report: ConfigReport&, out: u8[>..]&) -> bool {
+    let start = out.len;
+    config_get(cfg, key, "", out);
+    if trim(out[start..]).len == 0 {
+        out.resize(start);
+        report.missing.push(if key.len <= 63 { key } else { key[..63] });
+        return false;
+    }
+    return true;
+}
+
+fn config_report_ok(report: const ConfigReport&) -> bool {
+    return report.missing.len == 0;
+}
+
+fn config_report_format(report: const ConfigReport&, out: u8[>..]&) {
+    if report.missing.len == 0 { return; }
+    out.append("missing required configuration keys: ");
+    for i in report.missing.len {
+        if i > 0 { out.append(", "); }
+        out.append(report.missing[i][..]);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Secret Redaction & Structured JSON Logger
 // ---------------------------------------------------------------------------
@@ -404,6 +433,35 @@ fn metrics_render_prometheus(m: const Metrics&, out: u8[>..]&) {
             format(out, p.name[..], " ", p.value, "\n");
         }
     }
+}
+
+// Enterprise Prometheus Latency Histogram (microsecond buckets: 100, 500, 1000, 5000, 25000, 100000, 500000, +Inf)
+let HIST_BOUNDS_US: i64[7] = [100, 500, 1000, 5000, 25000, 100000, 500000];
+
+struct LatencyHistogram {
+    buckets: i64[8] = [0; 8],
+    sum_us: i64 = 0,
+    count: i64 = 0,
+}
+
+fn hist_observe_us(h: LatencyHistogram&, us: i64) {
+    let v = if us > 0 { us } else { 0 };
+    h.sum_us += v;
+    h.count += 1;
+    for i in 7 {
+        if v <= HIST_BOUNDS_US[i] { h.buckets[i] += 1; }
+    }
+    h.buckets[7] += 1;
+}
+
+fn hist_render_prometheus(h: const LatencyHistogram&, name: const u8[:], out: u8[>..]&) {
+    format(out, "# TYPE ", name, " histogram\n");
+    for i in 7 {
+        format(out, name, "_bucket{le=\"", HIST_BOUNDS_US[i], "\"} ", h.buckets[i], "\n");
+    }
+    format(out, name, "_bucket{le=\"+Inf\"} ", h.buckets[7], "\n");
+    format(out, name, "_sum ", h.sum_us, "\n");
+    format(out, name, "_count ", h.count, "\n");
 }
 
 // ---------------------------------------------------------------------------
