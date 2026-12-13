@@ -1,6 +1,6 @@
 package {
     name = "kboot_config"
-    version = "0.2.0"
+    version = "0.3.0"
     license = "MIT"
     description = "Layered configuration (.env + OS env + defaults), structured JSON logger with automatic secret redaction, and metrics/health probes."
     edition = "2026"
