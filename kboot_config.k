@@ -405,3 +405,39 @@ fn metrics_render_prometheus(m: const Metrics&, out: u8[>..]&) {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Compile-Time AOP Tracing Wrapper Decorators (`wrap { next() }` / `await next()`)
+// ---------------------------------------------------------------------------
+
+var trace_logging_enabled: bool = false;
+var trace_call_count: i64 = 0;
+var trace_last_duration_us: i64 = 0;
+
+fn trace_record_span(label: const u8[:], start_ns: i64) {
+    let dt_us = (time_ns() - start_ns) / 1000;
+    trace_call_count += 1;
+    trace_last_duration_us = if dt_us > 0 { dt_us } else { 1 };
+    if trace_logging_enabled {
+        var msg: u8[>..] = [];
+        format(msg, "span=", label, " duration_us=", trace_last_duration_us);
+        let l = Logger { component: "kboot_trace", min_level: LOG_INFO, json_format: true };
+        log_emit(l, LOG_INFO, msg[..], "");
+    }
+}
+
+decorator Traced(label: const u8[:]) on fn {
+    wrap {
+        let _trace_t0 = time_ns();
+        defer trace_record_span(label, _trace_t0);
+        next()
+    }
+}
+
+decorator TracedAsync(label: const u8[:]) on async fn {
+    wrap {
+        let _trace_t0 = time_ns();
+        defer trace_record_span(label, _trace_t0);
+        return await next();
+    }
+}
