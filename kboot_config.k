@@ -5,6 +5,7 @@ namespace kboot_config;
 
 import std;
 import os;
+import ffi;
 import json;
 
 // ---------------------------------------------------------------------------
@@ -23,39 +24,79 @@ root struct Config {
     index: i64[>..<] = [],
 }
 
+fn clip_utf8(s: const u8[:], cap: i64) -> const u8[:] {
+    if cap <= 0 { return s[..0]; }
+    if s.len <= cap { return s; }
+    var end = cap;
+    while end > 0 && (s[end] & 0xC0) == 0x80 { end -= 1; }
+    return s[..end];
+}
+
 fn clip127(s: const u8[:]) -> const u8[:] {
-    return if s.len > 127 { s[..127] } else { s };
+    return clip_utf8(s, 127);
+}
+
+fn next_pow2_cap(min_cap: i64, count: i64) -> i64 {
+    var cap: i64 = 16;
+    let target = if min_cap < 16 { 16 } else { min_cap };
+    while cap < target { cap *= 2; }
+    while (count * 3) >= (cap * 2) {
+        cap *= 2;
+    }
+    return cap;
 }
 
 fn config_reindex(cfg: Config&, new_cap: i64) {
+    let cap = next_pow2_cap(new_cap, cfg.entries.len);
     cfg.index.clear();
-    cfg.index.resize(new_cap, 0);
-    let mask = new_cap - 1;
+    cfg.index.resize(cap, 0);
+    let mask = cap - 1;
     for i in cfg.entries.len {
         var slot = (hash(cfg.entries[i].key[..]) & (mask as u64)) as i64;
-        while cfg.index[slot] != 0 {
+        for _ in cap {
+            if cfg.index[slot] == 0 {
+                cfg.index[slot] = i + 1;
+                break;
+            }
             slot = (slot + 1) & mask;
         }
-        cfg.index[slot] = i + 1;
     }
 }
 
 fn config_find_idx(cfg: const Config&, key: const u8[:]) -> i64 {
+    let k = clip127(trim(key));
+    if k.len == 0 { return -1; }
     if cfg.index.len == 0 {
         for i in cfg.entries.len {
-            if cfg.entries[i].key[..] == key { return i; }
+            if cfg.entries[i].key[..] == k { return i; }
         }
         return -1;
     }
     let mask = cfg.index.len - 1;
-    var slot = (hash(key) & (mask as u64)) as i64;
-    loop {
+    var slot = (hash(k) & (mask as u64)) as i64;
+    for _ in cfg.index.len {
         let v = cfg.index[slot];
         if v == 0 { return -1; }
         let idx = v - 1;
-        if cfg.entries[idx].key[..] == key { return idx; }
+        if cfg.entries[idx].key[..] == k { return idx; }
         slot = (slot + 1) & mask;
     }
+    return -1;
+}
+
+fn config_compact_arena(cfg: Config&) {
+    var live: i64 = 0;
+    for i in cfg.entries.len { live += cfg.entries[i].val_len; }
+    if cfg.arena.len <= 8192 || cfg.arena.len <= live * 2 { return; }
+    var fresh: u8[>..] = [];
+    for i in cfg.entries.len {
+        let e = cfg.entries[i];
+        let noff = fresh.len;
+        fresh.append(cfg.arena[e.val_off..e.val_off + e.val_len]);
+        cfg.entries[i].val_off = noff;
+    }
+    cfg.arena.clear();
+    cfg.arena.append(fresh[..]);
 }
 
 fn config_set(cfg: Config&, key: const u8[:], value: const u8[:]) {
@@ -67,21 +108,25 @@ fn config_set(cfg: Config&, key: const u8[:], value: const u8[:]) {
     if existing >= 0 {
         cfg.entries[existing].val_off = off;
         cfg.entries[existing].val_len = value.len;
+        config_compact_arena(cfg);
         return;
     }
     let new_idx = cfg.entries.len;
     cfg.entries.push(ConfigEntry { key: k, val_off: off, val_len: value.len });
     if cfg.index.len == 0 {
-        config_reindex(cfg, 16);
+        config_reindex(cfg, next_pow2_cap(16, cfg.entries.len));
     } else if (cfg.entries.len * 3) >= (cfg.index.len * 2) {
         config_reindex(cfg, cfg.index.len * 2);
     } else {
         let mask = cfg.index.len - 1;
         var slot = (hash(k) & (mask as u64)) as i64;
-        while cfg.index[slot] != 0 {
+        for _ in cfg.index.len {
+            if cfg.index[slot] == 0 {
+                cfg.index[slot] = new_idx + 1;
+                break;
+            }
             slot = (slot + 1) & mask;
         }
-        cfg.index[slot] = new_idx + 1;
     }
 }
 
@@ -98,13 +143,17 @@ fn config_lookup_local(cfg: const Config&, key: const u8[:], out: u8[>..]&) -> b
 fn config_load_dotenv_str(cfg: Config&, text: const u8[:], override_existing: bool) -> i64 {
     var loaded: i64 = 0;
     var pos: i64 = 0;
+    // Strip leading UTF-8 BOM if present
+    if text.len >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF {
+        pos = 3;
+    }
     while pos < text.len {
         let nl = find(text[pos..], "\n");
         let end = if nl < 0 { text.len } else { pos + nl };
         var line = trim(text[pos..end]);
         pos = if nl < 0 { text.len } else { end + 1 };
         if line.len == 0 || line[0] == '#' { continue; }
-        if starts_with(line, "export ") {
+        if starts_with(line, "export ") || starts_with(line, "export\t") {
             line = trim(line[7..]);
         }
         let eq = find(line, "=");
@@ -112,12 +161,14 @@ fn config_load_dotenv_str(cfg: Config&, text: const u8[:], override_existing: bo
         let key = trim(line[..eq]);
         var raw_val = trim(line[eq + 1..]);
         var unquoted: u8[>..] = [];
-        if raw_val.len >= 2 && raw_val[0] == '"' && raw_val[raw_val.len - 1] == '"' {
-            let inner = raw_val[1..raw_val.len - 1];
-            var i: i64 = 0;
-            while i < inner.len {
-                if inner[i] == '\\' && i + 1 < inner.len {
-                    let nx = inner[i + 1];
+        var parsed_quoted = false;
+        if raw_val.len >= 2 && raw_val[0] == '"' {
+            var i: i64 = 1;
+            var closed = false;
+            while i < raw_val.len {
+                if raw_val[i] == '"' { closed = true; i += 1; break; }
+                if raw_val[i] == '\\' && i + 1 < raw_val.len {
+                    let nx = raw_val[i + 1];
                     if nx == 'n' { unquoted.push('\n'); }
                     else if nx == 'r' { unquoted.push('\r'); }
                     else if nx == 't' { unquoted.push('\t'); }
@@ -125,15 +176,42 @@ fn config_load_dotenv_str(cfg: Config&, text: const u8[:], override_existing: bo
                     i += 2;
                     continue;
                 }
-                unquoted.push(inner[i]);
+                unquoted.push(raw_val[i]);
                 i += 1;
             }
-        } else if raw_val.len >= 2 && raw_val[0] == '\'' && raw_val[raw_val.len - 1] == '\'' {
-            unquoted.append(raw_val[1..raw_val.len - 1]);
-        } else {
-            // Strip unquoted trailing inline comment ` # ...`
-            let hash = find(raw_val, " #");
-            if hash >= 0 { raw_val = trim(raw_val[..hash]); }
+            let tail = trim(raw_val[i..]);
+            if closed && (tail.len == 0 || tail[0] == '#') {
+                parsed_quoted = true;
+            } else {
+                unquoted.clear();
+            }
+        } else if raw_val.len >= 2 && raw_val[0] == '\'' {
+            var i: i64 = 1;
+            var closed = false;
+            while i < raw_val.len {
+                if raw_val[i] == '\'' { closed = true; i += 1; break; }
+                unquoted.push(raw_val[i]);
+                i += 1;
+            }
+            let tail = trim(raw_val[i..]);
+            if closed && (tail.len == 0 || tail[0] == '#') {
+                parsed_quoted = true;
+            } else {
+                unquoted.clear();
+            }
+        }
+        if !parsed_quoted {
+            // Strip empty-value comment (`KEY= # comment`) and unquoted inline comments (` #`, `\t#`)
+            if raw_val.len > 0 && raw_val[0] == '#' {
+                raw_val = raw_val[..0];
+            } else {
+                let h1 = find(raw_val, " #");
+                let h2 = find(raw_val, "\t#");
+                var cut = raw_val.len;
+                if h1 >= 0 && h1 < cut { cut = h1; }
+                if h2 >= 0 && h2 < cut { cut = h2; }
+                if cut < raw_val.len { raw_val = trim(raw_val[..cut]); }
+            }
             unquoted.append(raw_val);
         }
         if !override_existing {
@@ -182,8 +260,8 @@ fn config_get_bool(cfg: const Config&, key: const u8[:], default_val: bool) -> b
     config_get(cfg, key, "", buf);
     let s = trim(buf[..]);
     if s.len == 0 { return default_val; }
-    if s == "1" || s == "true" || s == "TRUE" || s == "yes" || s == "YES" || s == "on" { return true; }
-    if s == "0" || s == "false" || s == "FALSE" || s == "no" || s == "NO" || s == "off" { return false; }
+    if s == "1" || cfg_eq_fold(s, "true") || cfg_eq_fold(s, "yes") || cfg_eq_fold(s, "on") { return true; }
+    if s == "0" || cfg_eq_fold(s, "false") || cfg_eq_fold(s, "no") || cfg_eq_fold(s, "off") { return false; }
     return default_val;
 }
 
@@ -197,7 +275,7 @@ fn config_require(cfg: const Config&, key: const u8[:], report: ConfigReport&, o
     config_get(cfg, key, "", out);
     if trim(out[start..]).len == 0 {
         out.resize(start);
-        report.missing.push(if key.len <= 63 { key } else { key[..63] });
+        report.missing.push(clip_utf8(key, 63));
         return false;
     }
     return true;
@@ -227,30 +305,80 @@ let LOG_ERROR: i32 = 40;
 
 fn is_token_char(c: u8) -> bool {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+           (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' ||
+           c == '+' || c == '/' || c == '=' || c == ':' || c == '%' || c == '~';
 }
 
-// Mask common credential prefixes (sk-, ks_, oa_, ghp_, Bearer , JWT eyJ) in log strings.
+fn is_word_char(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+fn cfg_eq_fold(a: const u8[:], b: const u8[:]) -> bool {
+    if a.len != b.len { return false; }
+    for i in a.len {
+        let ca = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32 } else { a[i] };
+        let cb = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32 } else { b[i] };
+        if ca != cb { return false; }
+    }
+    return true;
+}
+
+fn cfg_hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0') as i32; }
+    if c >= 'a' && c <= 'f' { return (c - 'a' + 10) as i32; }
+    if c >= 'A' && c <= 'F' { return (c - 'A' + 10) as i32; }
+    return -1;
+}
+
+// Mask common credential prefixes (Bearer/Basic, sk-, ks_, ksac_, oa_, ghp_, JWT eyJ) in log strings.
 // Fast-path: scans in bulk and copies unchanged input in a single append when clean.
 fn redact_secrets(input: const u8[:], out: u8[>..]&) {
     var i: i64 = 0;
     var clean_start: i64 = 0;
     while i < input.len {
         let c = input[i];
+        let cl = if c >= 'A' && c <= 'Z' { c + 32 } else { c };
+        var pct_delim_before = false;
+        if i >= 3 && input[i - 3] == '%' {
+            let h1 = cfg_hex_val(input[i - 2]);
+            let h2 = cfg_hex_val(input[i - 1]);
+            if h1 >= 0 && h2 >= 0 {
+                let dec = ((h1 << 4) | h2) as! u8;
+                if !is_word_char(dec) { pct_delim_before = true; }
+            }
+        }
+        let at_word_start = (i == 0) || !is_word_char(input[i - 1]) || pct_delim_before;
         var matched_prefix: i64 = 0;
-        var is_bearer = false;
-        if c == 'B' && i + 7 <= input.len && input[i..i + 7] == "Bearer " {
-            matched_prefix = 7;
-            is_bearer = true;
-        } else if c == 's' && i + 3 <= input.len && input[i + 1] == 'k' && input[i + 2] == '-' {
+        var scheme_label: const u8[:] = "";
+        if at_word_start && cl == 'b' && i + 6 < input.len && cfg_eq_fold(input[i..i + 6], "bearer") {
+            if input[i + 6] == ' ' || input[i + 6] == '\t' || input[i + 6] == '+' {
+                matched_prefix = 7;
+                scheme_label = "Bearer ";
+            } else if i + 9 <= input.len && input[i + 6] == '%' &&
+                      ((input[i + 7] == '2' && input[i + 8] == '0') || (input[i + 7] == '0' && input[i + 8] == '9')) {
+                matched_prefix = 9;
+                scheme_label = "Bearer ";
+            }
+        } else if at_word_start && cl == 'b' && i + 5 < input.len && cfg_eq_fold(input[i..i + 5], "basic") {
+            if input[i + 5] == ' ' || input[i + 5] == '\t' || input[i + 5] == '+' {
+                matched_prefix = 6;
+                scheme_label = "Basic ";
+            } else if i + 8 <= input.len && input[i + 5] == '%' &&
+                      ((input[i + 6] == '2' && input[i + 7] == '0') || (input[i + 6] == '0' && input[i + 7] == '9')) {
+                matched_prefix = 8;
+                scheme_label = "Basic ";
+            }
+        } else if at_word_start && c == 's' && i + 3 <= input.len && input[i + 1] == 'k' && input[i + 2] == '-' {
             matched_prefix = 3;
-        } else if c == 'k' && i + 3 <= input.len && input[i + 1] == 's' && input[i + 2] == '_' {
+        } else if at_word_start && c == 'k' && i + 5 <= input.len && input[i..i + 5] == "ksac_" {
+            matched_prefix = 5;
+        } else if at_word_start && c == 'k' && i + 3 <= input.len && input[i + 1] == 's' && input[i + 2] == '_' {
             matched_prefix = 3;
-        } else if c == 'o' && i + 3 <= input.len && input[i + 1] == 'a' && input[i + 2] == '_' {
+        } else if at_word_start && c == 'o' && i + 3 <= input.len && input[i + 1] == 'a' && input[i + 2] == '_' {
             matched_prefix = 3;
-        } else if c == 'g' && i + 4 <= input.len && input[i..i + 4] == "ghp_" {
+        } else if at_word_start && c == 'g' && i + 4 <= input.len && input[i..i + 4] == "ghp_" {
             matched_prefix = 4;
-        } else if c == 'e' && i + 20 <= input.len && input[i + 1] == 'y' && input[i + 2] == 'J' {
+        } else if at_word_start && c == 'e' && i + 20 <= input.len && input[i + 1] == 'y' && input[i + 2] == 'J' {
             matched_prefix = 3;
         }
 
@@ -258,14 +386,51 @@ fn redact_secrets(input: const u8[:], out: u8[>..]&) {
             if i > clean_start {
                 out.append(input[clean_start..i]);
             }
-            if is_bearer {
-                out.append("Bearer [REDACTED]");
+            if scheme_label.len > 0 {
+                out.append(scheme_label);
+                i += matched_prefix;
+                while i < input.len {
+                    if input[i] == ' ' || input[i] == '\t' || input[i] == '+' {
+                        i += 1;
+                    } else if i + 3 <= input.len && input[i] == '%' &&
+                              ((input[i + 1] == '2' && input[i + 2] == '0') || (input[i + 1] == '0' && input[i + 2] == '9')) {
+                        i += 3;
+                    } else {
+                        break;
+                    }
+                }
+                // Consume optional surrounding quotes or JSON-escaped quotes (e.g. Bearer "tok" or Bearer \"tok\")
+                var q_esc = false;
+                var q_ch: u8 = 0;
+                if i + 1 < input.len && input[i] == '\\' && (input[i + 1] == '"' || input[i + 1] == '\'') {
+                    q_esc = true;
+                    q_ch = input[i + 1];
+                    out.push('\\');
+                    out.push(q_ch);
+                    i += 2;
+                } else if i < input.len && (input[i] == '"' || input[i] == '\'') {
+                    q_ch = input[i];
+                    out.push(q_ch);
+                    i += 1;
+                }
+                out.append("[REDACTED]");
+                while i < input.len && is_token_char(input[i]) {
+                    i += 1;
+                }
+                if q_esc && i + 1 < input.len && input[i] == '\\' && input[i + 1] == q_ch {
+                    out.push('\\');
+                    out.push(q_ch);
+                    i += 2;
+                } else if q_ch != 0 && !q_esc && i < input.len && input[i] == q_ch {
+                    out.push(q_ch);
+                    i += 1;
+                }
             } else {
                 out.append("[REDACTED]");
-            }
-            i += matched_prefix;
-            while i < input.len && is_token_char(input[i]) {
-                i += 1;
+                i += matched_prefix;
+                while i < input.len && is_token_char(input[i]) {
+                    i += 1;
+                }
             }
             clean_start = i;
             continue;
@@ -274,6 +439,16 @@ fn redact_secrets(input: const u8[:], out: u8[>..]&) {
     }
     if clean_start < input.len {
         out.append(input[clean_start..]);
+    }
+}
+
+fn append_log_plain_sanitized(src: const u8[:], out: u8[>..]&) {
+    for c in src {
+        if c == '\r' || c == '\n' || c == 0 {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
     }
 }
 
@@ -293,6 +468,8 @@ fn level_name(lvl: i32) -> const u8[:] {
 fn log_format(l: const Logger&, level: i32, msg: const u8[:], trace_id: const u8[:], out: u8[>..]&) {
     var safe_msg: u8[>..] = [];
     redact_secrets(msg, safe_msg);
+    var safe_trace: u8[>..] = [];
+    if trace_id.len > 0 { redact_secrets(trace_id, safe_trace); }
     let ts_ms = time_ns() / 1000000;
     if l.json_format {
         out.append("{\"ts\":");
@@ -301,17 +478,25 @@ fn log_format(l: const Logger&, level: i32, msg: const u8[:], trace_id: const u8
         json::format_string(out, level_name(level));
         out.append(",\"component\":");
         json::format_string(out, l.component[..]);
-        if trace_id.len > 0 {
+        if safe_trace.len > 0 {
             out.append(",\"trace_id\":");
-            json::format_string(out, trace_id);
+            json::format_string(out, safe_trace[..]);
         }
         out.append(",\"msg\":");
         json::format_string(out, safe_msg[..]);
         out.append("}\n");
     } else {
-        format(out, "[", level_name(level), "] ", l.component[..]);
-        if trace_id.len > 0 { format(out, " trace=", trace_id); }
-        format(out, " ", safe_msg[..], "\n");
+        out.push('[');
+        out.append(level_name(level));
+        out.append("] ");
+        append_log_plain_sanitized(l.component[..], out);
+        if safe_trace.len > 0 {
+            out.append(" trace=");
+            append_log_plain_sanitized(safe_trace[..], out);
+        }
+        out.push(' ');
+        append_log_plain_sanitized(safe_msg[..], out);
+        out.push('\n');
     }
 }
 
@@ -340,77 +525,110 @@ root struct Metrics {
 }
 
 fn metrics_reindex(m: Metrics&, new_cap: i64) {
+    let cap = next_pow2_cap(new_cap, m.points.len);
     m.index.clear();
-    m.index.resize(new_cap, 0);
-    let mask = new_cap - 1;
+    m.index.resize(cap, 0);
+    let mask = cap - 1;
     for i in m.points.len {
         var slot = (hash(m.points[i].name[..]) & (mask as u64)) as i64;
-        while m.index[slot] != 0 {
+        for _ in cap {
+            if m.index[slot] == 0 {
+                m.index[slot] = i + 1;
+                break;
+            }
             slot = (slot + 1) & mask;
         }
-        m.index[slot] = i + 1;
     }
 }
 
+fn metric_norm_key(name: const u8[:], out: u8[>..]&) {
+    out.clear();
+    sanitize_prom_name(name, out);
+    if out.len > 63 { out.resize(63); }
+}
+
 fn metrics_find_idx(m: const Metrics&, name: const u8[:]) -> i64 {
+    var nb: u8[>..] = [];
+    metric_norm_key(name, nb);
+    let k = nb[..];
     if m.index.len == 0 {
         for i in m.points.len {
-            if m.points[i].name[..] == name { return i; }
+            if m.points[i].name[..] == k { return i; }
         }
         return -1;
     }
     let mask = m.index.len - 1;
-    var slot = (hash(name) & (mask as u64)) as i64;
-    loop {
+    var slot = (hash(k) & (mask as u64)) as i64;
+    for _ in m.index.len {
         let v = m.index[slot];
         if v == 0 { return -1; }
         let idx = v - 1;
-        if m.points[idx].name[..] == name { return idx; }
+        if m.points[idx].name[..] == k { return idx; }
         slot = (slot + 1) & mask;
     }
+    return -1;
 }
 
-fn metrics_ensure_idx(m: Metrics&, k: const u8[:], kind: const u8[:]) -> i64 {
+fn metrics_ensure_idx(m: Metrics&, raw_name: const u8[:], kind: const u8[:]) -> i64 {
+    var nb: u8[>..] = [];
+    metric_norm_key(raw_name, nb);
+    let k = nb[..];
     let existing = metrics_find_idx(m, k);
     if existing >= 0 { return existing; }
     let idx = m.points.len;
     m.points.push(MetricPoint { name: k, kind: kind, value: 0, count: 0, max_val: 0 });
     if m.index.len == 0 {
-        metrics_reindex(m, 32);
+        metrics_reindex(m, next_pow2_cap(32, m.points.len));
     } else if (m.points.len * 3) >= (m.index.len * 2) {
         metrics_reindex(m, m.index.len * 2);
     } else {
         let mask = m.index.len - 1;
         var slot = (hash(k) & (mask as u64)) as i64;
-        while m.index[slot] != 0 {
+        for _ in m.index.len {
+            if m.index[slot] == 0 {
+                m.index[slot] = idx + 1;
+                break;
+            }
             slot = (slot + 1) & mask;
         }
-        m.index[slot] = idx + 1;
     }
     return idx;
 }
 
+let CFG_I64_MAX: i64 = 9223372036854775807;
+let CFG_I64_MIN: i64 = -9223372036854775807 - 1;
+
+fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0 && a > CFG_I64_MAX - b { return CFG_I64_MAX; }
+    if b < 0 && a < CFG_I64_MIN - b { return CFG_I64_MIN; }
+    return a + b;
+}
+
 fn metric_inc(m: Metrics&, name: const u8[:], delta: i64) {
-    let k = if name.len > 63 { name[..63] } else { name };
-    let idx = metrics_ensure_idx(m, k, "counter");
-    m.points[idx].value += delta;
+    let idx = metrics_ensure_idx(m, name, "counter");
+    if m.points[idx].kind[..] == "summary" { return; }
+    if m.points[idx].kind[..] == "counter" && delta < 0 { return; }
+    m.points[idx].value = sat_add_i64(m.points[idx].value, delta);
 }
 
 fn metric_set(m: Metrics&, name: const u8[:], val: i64) {
-    let k = if name.len > 63 { name[..63] } else { name };
-    let idx = metrics_ensure_idx(m, k, "gauge");
+    let idx = metrics_ensure_idx(m, name, "gauge");
     m.points[idx].value = val;
     m.points[idx].kind = "gauge";
 }
 
 // Observe a latency/size sample (e.g. microseconds) into a Prometheus summary metric.
 fn metric_observe(m: Metrics&, name: const u8[:], sample: i64) {
-    let k = if name.len > 63 { name[..63] } else { name };
-    let idx = metrics_ensure_idx(m, k, "summary");
-    m.points[idx].kind = "summary";
-    m.points[idx].value += sample;
-    m.points[idx].count += 1;
-    if sample > m.points[idx].max_val {
+    let idx = metrics_ensure_idx(m, name, "summary");
+    if m.points[idx].kind[..] != "summary" {
+        m.points[idx].kind = "summary";
+        m.points[idx].value = 0;
+        m.points[idx].count = 0;
+    }
+    let first = (m.points[idx].count == 0);
+    m.points[idx].value = sat_add_i64(m.points[idx].value, sample);
+    m.points[idx].count = sat_add_i64(m.points[idx].count, 1);
+    if first || sample > m.points[idx].max_val {
         m.points[idx].max_val = sample;
     }
 }
@@ -420,17 +638,32 @@ fn metric_get(m: const Metrics&, name: const u8[:]) -> i64 {
     return if idx >= 0 { m.points[idx].value } else { 0 };
 }
 
+fn sanitize_prom_name(name: const u8[:], out: u8[>..]&) {
+    if name.len == 0 { out.append("_unnamed"); return; }
+    let c0 = name[0];
+    let ok0 = (c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_' || c0 == ':';
+    if !ok0 { out.push('_'); }
+    for c in name {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '_' || c == ':';
+        out.push(if ok { c } else { '_' });
+    }
+}
+
 fn metrics_render_prometheus(m: const Metrics&, out: u8[>..]&) {
     for i in m.points.len {
         let p = m.points[i];
+        var sname: u8[>..] = [];
+        sanitize_prom_name(p.name[..], sname);
         if p.kind[..] == "summary" {
-            format(out, "# TYPE ", p.name[..], " summary\n");
-            format(out, p.name[..], "_sum ", p.value, "\n");
-            format(out, p.name[..], "_count ", p.count, "\n");
-            format(out, p.name[..], "_max ", p.max_val, "\n");
+            format(out, "# TYPE ", sname[..], " summary\n");
+            format(out, sname[..], "_sum ", p.value, "\n");
+            format(out, sname[..], "_count ", p.count, "\n");
+            format(out, "# TYPE ", sname[..], "_max gauge\n");
+            format(out, sname[..], "_max ", p.max_val, "\n");
         } else {
-            format(out, "# TYPE ", p.name[..], " ", p.kind[..], "\n");
-            format(out, p.name[..], " ", p.value, "\n");
+            format(out, "# TYPE ", sname[..], " ", p.kind[..], "\n");
+            format(out, sname[..], " ", p.value, "\n");
         }
     }
 }
@@ -446,39 +679,61 @@ struct LatencyHistogram {
 
 fn hist_observe_us(h: LatencyHistogram&, us: i64) {
     let v = if us > 0 { us } else { 0 };
-    h.sum_us += v;
-    h.count += 1;
+    h.sum_us = sat_add_i64(h.sum_us, v);
+    h.count = sat_add_i64(h.count, 1);
     for i in 7 {
-        if v <= HIST_BOUNDS_US[i] { h.buckets[i] += 1; }
+        if v <= HIST_BOUNDS_US[i] { h.buckets[i] = sat_add_i64(h.buckets[i], 1); }
     }
-    h.buckets[7] += 1;
+    h.buckets[7] = sat_add_i64(h.buckets[7], 1);
 }
 
 fn hist_render_prometheus(h: const LatencyHistogram&, name: const u8[:], out: u8[>..]&) {
-    format(out, "# TYPE ", name, " histogram\n");
+    var sname: u8[>..] = [];
+    sanitize_prom_name(name, sname);
+    format(out, "# TYPE ", sname[..], " histogram\n");
     for i in 7 {
-        format(out, name, "_bucket{le=\"", HIST_BOUNDS_US[i], "\"} ", h.buckets[i], "\n");
+        format(out, sname[..], "_bucket{le=\"", HIST_BOUNDS_US[i], "\"} ", h.buckets[i], "\n");
     }
-    format(out, name, "_bucket{le=\"+Inf\"} ", h.buckets[7], "\n");
-    format(out, name, "_sum ", h.sum_us, "\n");
-    format(out, name, "_count ", h.count, "\n");
+    format(out, sname[..], "_bucket{le=\"+Inf\"} ", h.buckets[7], "\n");
+    format(out, sname[..], "_sum ", h.sum_us, "\n");
+    format(out, sname[..], "_count ", h.count, "\n");
 }
 
 // ---------------------------------------------------------------------------
 // Compile-Time AOP Tracing Wrapper Decorators (`wrap { next() }` / `await next()`)
 // ---------------------------------------------------------------------------
 
-var trace_logging_enabled: bool = false;
-var trace_call_count: i64 = 0;
-var trace_last_duration_us: i64 = 0;
+var g_trace_atomic_buf: u8[32] = [0; 32];
+
+fn trace_atomic_base() -> u64 {
+    return (ffi::slice_ptr(g_trace_atomic_buf[..]) + 7) & 0xFFFFFFFFFFFFFFF8;
+}
+
+fn trace_set_logging_enabled(enabled: bool) {
+    ffi::atomic_store_i64(trace_atomic_base() + 16, if enabled { 1 } else { 0 });
+}
+
+fn trace_is_logging_enabled() -> bool {
+    return ffi::atomic_load_i64(trace_atomic_base() + 16) != 0;
+}
+
+fn trace_get_call_count() -> i64 {
+    return ffi::atomic_load_i64(trace_atomic_base());
+}
+
+fn trace_get_last_duration_us() -> i64 {
+    return ffi::atomic_load_i64(trace_atomic_base() + 8);
+}
 
 fn trace_record_span(label: const u8[:], start_ns: i64) {
-    let dt_us = (time_ns() - start_ns) / 1000;
-    trace_call_count += 1;
-    trace_last_duration_us = if dt_us > 0 { dt_us } else { 1 };
-    if trace_logging_enabled {
+    let dt_us = (clock_ns() - start_ns) / 1000;
+    let dur_us = if dt_us > 0 { dt_us } else { 1 };
+    let base = trace_atomic_base();
+    let _ = ffi::atomic_add_i64(base, 1);
+    ffi::atomic_store_i64(base + 8, dur_us);
+    if ffi::atomic_load_i64(base + 16) != 0 {
         var msg: u8[>..] = [];
-        format(msg, "span=", label, " duration_us=", trace_last_duration_us);
+        format(msg, "span=", label, " duration_us=", dur_us);
         let l = Logger { component: "kboot_trace", min_level: LOG_INFO, json_format: true };
         log_emit(l, LOG_INFO, msg[..], "");
     }
@@ -486,7 +741,7 @@ fn trace_record_span(label: const u8[:], start_ns: i64) {
 
 decorator Traced(label: const u8[:]) on fn {
     wrap {
-        let _trace_t0 = time_ns();
+        let _trace_t0 = clock_ns();
         defer trace_record_span(label, _trace_t0);
         next()
     }
@@ -494,8 +749,81 @@ decorator Traced(label: const u8[:]) on fn {
 
 decorator TracedAsync(label: const u8[:]) on async fn {
     wrap {
-        let _trace_t0 = time_ns();
+        let _trace_t0 = clock_ns();
         defer trace_record_span(label, _trace_t0);
         return await next();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Fluent UFCS Chaining API (`Config&`, `ConfigReport&`, `Metrics&`, `LatencyHistogram&`, `Logger`)
+// ---------------------------------------------------------------------------
+
+fn set(cfg: Config&, key: const u8[:], value: const u8[:]) -> Config& {
+    config_set(cfg, key, value);
+    return cfg;
+}
+
+fn load_dotenv(cfg: Config&, content: const u8[:], override_existing: bool = false) -> Config& {
+    let _ = config_load_dotenv_str(cfg, content, override_existing);
+    return cfg;
+}
+
+fn load_dotenv_file(cfg: Config&, path: const u8[:], override_existing: bool = false) -> bool {
+    return config_load_dotenv_file(cfg, path, override_existing);
+}
+
+fn get(cfg: const Config&, key: const u8[:], default_val: const u8[:], out: u8[>..]&) {
+    config_get(cfg, key, default_val, out);
+}
+
+fn get_override_first(cfg: const Config&, key: const u8[:], default_val: const u8[:], out: u8[>..]&) {
+    config_get_override_first(cfg, key, default_val, out);
+}
+
+fn get_int(cfg: const Config&, key: const u8[:], default_val: i64) -> i64 {
+    return config_get_int(cfg, key, default_val);
+}
+
+fn get_bool(cfg: const Config&, key: const u8[:], default_val: bool) -> bool {
+    return config_get_bool(cfg, key, default_val);
+}
+
+fn require(cfg: const Config&, key: const u8[:], report: ConfigReport&, out: u8[>..]&) -> bool {
+    return config_require(cfg, key, report, out);
+}
+
+fn ok(report: const ConfigReport&) -> bool { return config_report_ok(report); }
+fn format_missing(report: const ConfigReport&, out: u8[>..]&) { config_report_format(report, out); }
+
+fn inc(m: Metrics&, name: const u8[:], delta: i64 = 1) -> Metrics& {
+    metric_inc(m, name, delta);
+    return m;
+}
+
+fn set(m: Metrics&, name: const u8[:], val: i64) -> Metrics& {
+    metric_set(m, name, val);
+    return m;
+}
+
+fn observe(m: Metrics&, name: const u8[:], sample: i64) -> Metrics& {
+    metric_observe(m, name, sample);
+    return m;
+}
+
+fn get(m: const Metrics&, name: const u8[:]) -> i64 { return metric_get(m, name); }
+fn render_prometheus(m: const Metrics&, out: u8[>..]&) { metrics_render_prometheus(m, out); }
+
+fn observe_us(h: LatencyHistogram&, us: i64) -> LatencyHistogram& {
+    hist_observe_us(h, us);
+    return h;
+}
+
+fn render_prometheus(h: const LatencyHistogram&, name: const u8[:], out: u8[>..]&) {
+    hist_render_prometheus(h, name, out);
+}
+
+fn debug(l: Logger, msg: const u8[:], trace_id: const u8[:] = "") { log_emit(l, LOG_DEBUG, msg, trace_id); }
+fn info(l: Logger, msg: const u8[:], trace_id: const u8[:] = "") { log_emit(l, LOG_INFO, msg, trace_id); }
+fn warn(l: Logger, msg: const u8[:], trace_id: const u8[:] = "") { log_emit(l, LOG_WARN, msg, trace_id); }
+fn error(l: Logger, msg: const u8[:], trace_id: const u8[:] = "") { log_emit(l, LOG_ERROR, msg, trace_id); }

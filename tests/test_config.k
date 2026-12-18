@@ -23,14 +23,24 @@ fn main() {
     kboot_config::config_get_override_first(cfg, "SECRET", "", sec);
     assert(sec[..] == "my-secret-value");
 
-    // Redaction test
+    // Redaction test (case-insensitive Bearer/Basic, multi-space, Base64 chars, ksac_ OAuth code)
     let logger = kboot_config::Logger { component: "kspace", min_level: kboot_config::LOG_INFO, json_format: true };
     var line: u8[>..] = [];
-    kboot_config::log_format(logger, kboot_config::LOG_INFO, "auth failed with Bearer tok_secret123 and sk-live999", "trc_1", line);
-    assert(find(line, "tok_secret123") < 0);
+    kboot_config::log_format(logger, kboot_config::LOG_INFO, "auth failed with bearer  tok+abc/def= and Basic dXNlcjpwYXNz and ksac_oauth123 and sk-live999", "trc_1", line);
+    assert(find(line, "tok+abc") < 0);
+    assert(find(line, "dXNlcjpwYXNz") < 0);
+    assert(find(line, "ksac_oauth123") < 0);
     assert(find(line, "sk-live999") < 0);
     assert(find(line, "[REDACTED]") >= 0);
     assert(find(line, "\"trace_id\":\"trc_1\"") >= 0);
+
+    // Plain-text log CRLF injection sanitization
+    let plain_logger = kboot_config::Logger { component: "kspace", min_level: kboot_config::LOG_INFO, json_format: false };
+    var plain_line: u8[>..] = [];
+    kboot_config::log_format(plain_logger, kboot_config::LOG_INFO, "line1\r\n[ERROR] forged", "t\n1", plain_line);
+    // Only the single trailing newline is allowed
+    assert(find(plain_line[..plain_line.len - 1], "\n") < 0);
+    assert(find(plain_line, "\r") < 0);
 
     // Metrics test
     var metrics = kboot_config::Metrics { .. };
@@ -62,6 +72,156 @@ fn main() {
     assert(find(hprom, "http_request_duration_us_bucket{le=\"100\"} 1") >= 0);
     assert(find(hprom, "http_request_duration_us_bucket{le=\"+Inf\"} 3") >= 0);
     assert(find(hprom, "http_request_duration_us_count 3") >= 0);
+
+    // Pass-2 regressions: .env empty-value inline comment, quoted/URL-encoded redaction, negative max_val & prom dedup
+    var cfg2 = kboot_config::Config { .. };
+    let _ = kboot_config::config_load_dotenv_str(cfg2, "JWT_SECRET= # set in prod\nexport\tAPP_ENV=prod\t# comment\n", true);
+    var crep = kboot_config::ConfigReport { .. };
+    var req_v: u8[>..] = [];
+    assert(!kboot_config::config_require(cfg2, "JWT_SECRET", crep, req_v));
+    assert(kboot_config::config_require(cfg2, "APP_ENV", crep, req_v) && req_v[..] == "prod");
+
+    var red2: u8[>..] = [];
+    kboot_config::redact_secrets("auth=Bearer \"top_secret_99\" url=sk-abc%2FSECRET task-123", red2);
+    assert(find(red2, "top_secret_99") < 0 && find(red2, "SECRET") < 0 && find(red2, "task-123") >= 0);
+
+    var m2 = kboot_config::Metrics { .. };
+    kboot_config::metric_inc(m2, "http.req", 2);
+    kboot_config::metric_inc(m2, "http-req", 3);
+    assert(kboot_config::metric_get(m2, "http_req") == 5);
+    kboot_config::metric_observe(m2, "temp_c", -10);
+    kboot_config::metric_observe(m2, "temp_c", -4);
+    var m2p: u8[>..] = [];
+    kboot_config::metrics_render_prometheus(m2, m2p);
+    assert(find(m2p, "temp_c_max -4") >= 0);
+
+    // Pass-3 regressions: RFC 6750 '~' token char, URL-encoded %20 Bearer / %20sk- redaction, atomic trace duration
+    var r_tilde: u8[>..] = [];
+    kboot_config::redact_secrets("Authorization: Bearer abc~SECRET_TAIL_999", r_tilde);
+    assert(find(r_tilde, "SECRET_TAIL") < 0);
+    var r_pct: u8[>..] = [];
+    kboot_config::redact_secrets("GET /cb?auth=Bearer%20secret_jwt_tok&k=%20sk-live999", r_pct);
+    assert(find(r_pct, "secret_jwt_tok") < 0 && find(r_pct, "sk-live999") < 0);
+    kboot_config::trace_record_span("test_span", clock_ns() - 5000);
+    assert(kboot_config::trace_get_last_duration_us() >= 1);
+
+    // Pass-4 regressions: URL-encoded %3D/%3A delimiter redaction, Bearer%20%20"secret", UTF-8 BOM + unclosed quotes, case-insensitive bool, counter monotonicity & atomic trace_logging_enabled
+    var r_p4: u8[>..] = [];
+    kboot_config::redact_secrets("next=%2Fapi%3Fkey%3Dsk-live-secret123 hdr=Authorization%3ABearer%20tok123 x=Bearer%20%20\"super_secret\"", r_p4);
+    assert(find(r_p4, "sk-live-secret123") < 0 && find(r_p4, "tok123") < 0 && find(r_p4, "super_secret") < 0);
+    var cfg4 = kboot_config::Config { .. };
+    let _ = kboot_config::config_load_dotenv_str(cfg4, "\xEF\xBB\xBFPORT=8080\nTLS=ON\nPASS=\"unclosed\n", true);
+    assert(kboot_config::config_get_int(cfg4, "PORT", 0) == 8080);
+    assert(kboot_config::config_get_bool(cfg4, "TLS", false));
+    var pass_v: u8[>..] = [];
+    kboot_config::config_get(cfg4, "PASS", "", pass_v);
+    assert(pass_v[..] == "\"unclosed");
+    var m4 = kboot_config::Metrics { .. };
+    kboot_config::metric_inc(m4, "req_cnt", 5);
+    kboot_config::metric_inc(m4, "req_cnt", -10);
+    assert(kboot_config::metric_get(m4, "req_cnt") == 5);
+    kboot_config::trace_set_logging_enabled(false);
+    assert(!kboot_config::trace_is_logging_enabled());
+
+    // Wave-1 coverage: UTF-8 clipping, arena compaction, dotenv file + escapes + no-override,
+    // config_get env/default, bool false/default, Basic%20 & escaped-quote redaction, log_emit WARN/ERROR,
+    // metrics >16 keys hash probing + new summary, trace logging enabled
+    var cfg_c = kboot_config::Config { .. };
+    // UTF-8 3-byte char at boundary of clip127
+    var long_utf8: u8[>..] = [];
+    for _ in 126 { long_utf8.push('a'); }
+    long_utf8.append("中"); // 3 bytes starting at 126 -> clipped cleanly to 126
+    kboot_config::config_set(cfg_c, long_utf8[..], "v");
+    // Trigger arena compaction (>8192 bytes dead arena space)
+    var big_v: u8[>..] = [];
+    for _ in 1024 { big_v.push('x'); }
+    for _ in 12 { kboot_config::config_set(cfg_c, "BIG_KEY", big_v[..]); }
+    var big_out: u8[>..] = [];
+    kboot_config::config_get(cfg_c, "BIG_KEY", "", big_out);
+    assert(big_out.len == 1024);
+    var env_out: u8[>..] = [];
+    kboot_config::config_get(cfg_c, "PATH", "fallback", env_out);
+    assert(env_out.len > 0);
+    var def_out: u8[>..] = [];
+    kboot_config::config_get(cfg_c, "KBOOT_DEFINITELY_MISSING_XYZ_999", "defval", def_out);
+    assert(def_out[..] == "defval");
+
+    let env_path = "/tmp/kboot_cfg_w1_test.env";
+    assert(write_file(env_path, "ESC=\"a\\nb\\rc\\td\\\"e\"\nEXISTING=newval\nB_NO=off\nB_BAD=maybe\n"));
+    kboot_config::config_set(cfg_c, "EXISTING", "keepme");
+    let loaded_ok = kboot_config::config_load_dotenv_file(cfg_c, env_path, false);
+    assert(loaded_ok);
+    assert(!kboot_config::config_load_dotenv_file(cfg_c, "/tmp/kboot_definitely_no_such_file_999.env", false));
+    let _ = delete_file(env_path);
+    var ex_v: u8[>..] = [];
+    kboot_config::config_get(cfg_c, "EXISTING", "", ex_v);
+    assert(ex_v[..] == "keepme");
+    var esc_v: u8[>..] = [];
+    kboot_config::config_get(cfg_c, "ESC", "", esc_v);
+    assert(esc_v[..] == "a\nb\rc\td\"e");
+    assert(!kboot_config::config_get_bool(cfg_c, "B_NO", true));
+    assert(kboot_config::config_get_bool(cfg_c, "B_BAD", true));
+
+    var red_w1: u8[>..] = [];
+    kboot_config::redact_secrets("h=Basic%20dXNlcjpwYXNz json=Bearer \\\"jwt_secret_val\\\"", red_w1);
+    assert(find(red_w1, "dXNlcjpwYXNz") < 0 && find(red_w1, "jwt_secret_val") < 0);
+
+    let l_w = kboot_config::Logger { component: "cov", min_level: kboot_config::LOG_WARN, json_format: false };
+    kboot_config::log_emit(l_w, kboot_config::LOG_INFO, "suppressed", "");
+    kboot_config::log_emit(l_w, kboot_config::LOG_WARN, "warn-msg", "tr1");
+    kboot_config::log_emit(l_w, kboot_config::LOG_ERROR, "err-msg", "tr2");
+
+    var m_w1 = kboot_config::Metrics { .. };
+    for i in 24 {
+        var kn: u8[>..] = [];
+        format(kn, "metric_k_", i);
+        kboot_config::metric_inc(m_w1, kn[..], 1);
+    }
+    kboot_config::metric_observe(m_w1, "brand_new_summary", 42);
+    assert(kboot_config::metric_get(m_w1, "metric_k_23") == 1);
+
+    kboot_config::trace_set_logging_enabled(true);
+    kboot_config::trace_record_span("cov_logged_span", clock_ns() - 2000);
+    kboot_config::trace_set_logging_enabled(false);
+
+    // Pass-5 regression: sat_add_i64 negative underflow saturation on gauge
+    var m_p5 = kboot_config::Metrics { .. };
+    kboot_config::metric_set(m_p5, "g_min", kboot_config::CFG_I64_MIN + 5);
+    kboot_config::metric_inc(m_p5, "g_min", -100);
+    assert(kboot_config::metric_get(m_p5, "g_min") == kboot_config::CFG_I64_MIN);
+
+    // Fluent UFCS Config, ConfigReport, Metrics, LatencyHistogram & Logger chaining
+    var fc = kboot_config::Config { .. };
+    fc.set("APP_PORT", "9090")
+      .load_dotenv("FEATURE_X=true\n", true);
+    assert(!fc.load_dotenv_file("/nonexistent/.env.missing"));
+    var fv: u8[>..] = [];
+    fc.get("APP_PORT", "8000", fv);
+    assert(fv[..] == "9090" && fc.get_int("APP_PORT", 8000) == 9090 && fc.get_bool("FEATURE_X", false));
+    fv.clear();
+    fc.get_override_first("APP_PORT", "8000", fv);
+    assert(fv[..] == "9090");
+    var frep = kboot_config::ConfigReport { .. };
+    assert(!fc.require("MISSING_FLUENT_KEY", frep, fv) && !frep.ok());
+    var fmsg: u8[>..] = [];
+    frep.format_missing(fmsg);
+    assert(find(fmsg, "MISSING_FLUENT_KEY") >= 0);
+
+    var fm = kboot_config::Metrics { .. };
+    fm.inc("req_total", 2).set("active_conns", 5).observe("lat_us", 120);
+    assert(fm.get("req_total") == 2 && fm.get("active_conns") == 5);
+    var fprom: u8[>..] = [];
+    fm.render_prometheus(fprom);
+    assert(find(fprom, "req_total 2") >= 0);
+
+    var fh = kboot_config::LatencyHistogram { .. };
+    fh.observe_us(50).observe_us(400);
+    var fh_out: u8[>..] = [];
+    fh.render_prometheus("http_lat", fh_out);
+    assert(find(fh_out, "http_lat_count 2") >= 0);
+
+    let flog = kboot_config::Logger { component: "fluent", min_level: kboot_config::LOG_ERROR + 10, json_format: true };
+    flog.debug("d"); flog.info("i"); flog.warn("w"); flog.error("e");
 
     print("kboot_config tests passed");
 }
