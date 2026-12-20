@@ -827,3 +827,224 @@ fn debug(l: Logger, msg: const u8[:], trace_id: const u8[:] = "") { log_emit(l, 
 fn info(l: Logger, msg: const u8[:], trace_id: const u8[:] = "") { log_emit(l, LOG_INFO, msg, trace_id); }
 fn warn(l: Logger, msg: const u8[:], trace_id: const u8[:] = "") { log_emit(l, LOG_WARN, msg, trace_id); }
 fn error(l: Logger, msg: const u8[:], trace_id: const u8[:] = "") { log_emit(l, LOG_ERROR, msg, trace_id); }
+
+// ---------------------------------------------------------------------------
+// Kense OS Observability: OTLP/JSON Spans, Pool Prometheus Export & Diagnostics
+// ---------------------------------------------------------------------------
+
+struct OtlpSpan {
+    trace_id: u8[..32] = "",
+    span_id: u8[..16] = "",
+    parent_span_id: u8[..16] = "",
+    name: u8[..127] = "",
+    service: u8[..63] = "kboot",
+    start_ns: i64 = 0,
+    end_ns: i64 = 0,
+    status_code: i32 = 1, // 1=OK, 2=ERROR per OTLP spec
+    attr_key: u8[..63] = "",
+    attr_val: u8[..127] = "",
+}
+
+// Format a single OTLP/JSON ExportTraceServiceRequest payload for KObserve / OpenTelemetry Collector.
+fn otlp_span_format_json(s: const OtlpSpan&, out: u8[>..]&) {
+    out.append("{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":");
+    json::format_string(out, s.service[..]);
+    out.append("}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"kboot\"},\"spans\":[{\"traceId\":");
+    json::format_string(out, s.trace_id[..]);
+    out.append(",\"spanId\":"); json::format_string(out, s.span_id[..]);
+    if s.parent_span_id.len > 0 {
+        out.append(",\"parentSpanId\":"); json::format_string(out, s.parent_span_id[..]);
+    }
+    out.append(",\"name\":"); json::format_string(out, s.name[..]);
+    out.append(",\"startTimeUnixNano\":\""); format(out, s.start_ns);
+    out.append("\",\"endTimeUnixNano\":\""); format(out, s.end_ns);
+    out.append("\",\"status\":{\"code\":"); format(out, s.status_code);
+    out.push('}');
+    if s.attr_key.len > 0 {
+        out.append(",\"attributes\":[{\"key\":"); json::format_string(out, s.attr_key[..]);
+        out.append(",\"value\":{\"stringValue\":"); json::format_string(out, s.attr_val[..]);
+        out.append("}}]");
+    }
+    out.append("}]}]}]}");
+}
+
+// Append standard KBoot DB connection pool gauges & counters in Prometheus text exposition format.
+fn metrics_append_pool_prometheus(active_conns: i64, idle_conns: i64, total_checkouts: i64,
+                                  total_resets: i64, evicted_dirty: i64, rejected_stale: i64,
+                                  out: u8[>..]&) {
+    out.append("# TYPE kboot_db_pool_active_connections gauge\nkboot_db_pool_active_connections ");
+    format(out, active_conns);
+    out.append("\n# TYPE kboot_db_pool_idle_connections gauge\nkboot_db_pool_idle_connections ");
+    format(out, idle_conns);
+    out.append("\n# TYPE kboot_db_pool_checkouts_total counter\nkboot_db_pool_checkouts_total ");
+    format(out, total_checkouts);
+    out.append("\n# TYPE kboot_db_pool_session_resets_total counter\nkboot_db_pool_session_resets_total ");
+    format(out, total_resets);
+    out.append("\n# TYPE kboot_db_pool_evicted_dirty_total counter\nkboot_db_pool_evicted_dirty_total ");
+    format(out, evicted_dirty);
+    out.append("\n# TYPE kboot_db_pool_stale_releases_rejected_total counter\nkboot_db_pool_stale_releases_rejected_total ");
+    format(out, rejected_stale);
+    out.push('\n');
+}
+
+fn cfg_is_sensitive_key(key: const u8[:]) -> bool {
+    var low: u8[>..] = [];
+    for i in key.len {
+        let c = key[i];
+        low.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c });
+    }
+    let s = low[..];
+    return find(s, "secret") >= 0 || find(s, "password") >= 0 ||
+           find(s, "token") >= 0 || find(s, "key") >= 0 ||
+           find(s, "dsn") >= 0 || find(s, "auth") >= 0;
+}
+
+// Render an Actuator-style secret-redacted runtime diagnostics JSON snapshot.
+fn diagnostics_snapshot_json(service_name: const u8[:], version: const u8[:],
+                             cfg: const Config&, m: const Metrics&, out: u8[>..]&) {
+    out.append("{\"service\":"); json::format_string(out, service_name);
+    out.append(",\"version\":"); json::format_string(out, version);
+    out.append(",\"trace_calls\":"); format(out, trace_get_call_count());
+    out.append(",\"trace_last_us\":"); format(out, trace_get_last_duration_us());
+    out.append(",\"config\":{");
+    for i in cfg.entries.len {
+        if i > 0 { out.push(','); }
+        let k = cfg.entries[i].key[..];
+        json::format_string(out, k);
+        out.push(':');
+        if cfg_is_sensitive_key(k) {
+            out.append("\"[REDACTED]\"");
+        } else {
+            let off = cfg.entries[i].val_off;
+            let vlen = cfg.entries[i].val_len;
+            json::format_string(out, cfg.arena[off..off + vlen]);
+        }
+    }
+    out.append("},\"metrics\":{");
+    for i in m.points.len {
+        if i > 0 { out.push(','); }
+        json::format_string(out, m.points[i].name[..]);
+        out.push(':');
+        format(out, m.points[i].value);
+    }
+    out.append("}}");
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Runtime Log Level, Request-Scoped MDC JSON Logging & OTLP Batcher
+// ---------------------------------------------------------------------------
+
+var g_runtime_log_buf: u8[16] = [0; 16];
+var g_runtime_log_set: bool = false;
+
+fn runtime_log_ptr() -> u64 {
+    return (ffi::slice_ptr(g_runtime_log_buf[..]) + 7) & 0xFFFFFFFFFFFFFFF8;
+}
+
+// Dynamically adjust the active log level at runtime without restarting the service.
+// Pass -1 to restore each Logger's configured `min_level`.
+fn log_set_runtime_level(level: i32) {
+    g_runtime_log_set = (level >= 0);
+    ffi::atomic_store_i64(runtime_log_ptr(), level);
+}
+
+fn log_get_runtime_level() -> i32 {
+    if !g_runtime_log_set { return -1; }
+    return ffi::atomic_load_i64(runtime_log_ptr()) as! i32;
+}
+
+struct MdcContext {
+    trace_id: u8[..32] = "",
+    span_id: u8[..16] = "",
+    org_id: u8[..63] = "",
+    project_id: u8[..63] = "",
+    request_id: u8[..63] = "",
+    actor_id: u8[..63] = "",
+}
+
+// Format a request-scoped MDC JSON log line honoring dynamic runtime level and redacting sensitive extras.
+// Returns false if filtered out by log level.
+fn log_mdc_format_json(l: const Logger&, level: i32, mdc: const MdcContext&, msg: const u8[:],
+                       extra_key: const u8[:], extra_val: const u8[:], out: u8[>..]&) -> bool {
+    let rt_lvl = log_get_runtime_level();
+    let eff_min = if rt_lvl >= 0 { rt_lvl } else { l.min_level };
+    if level < eff_min { return false; }
+
+    var safe_msg: u8[>..] = [];
+    redact_secrets(msg, safe_msg);
+    let ts_ms = time_ns() / 1000000;
+    out.append("{\"ts\":"); json::format_int(out, ts_ms);
+    out.append(",\"level\":"); json::format_string(out, level_name(level));
+    out.append(",\"component\":"); json::format_string(out, l.component[..]);
+    if mdc.trace_id.len > 0 { out.append(",\"trace_id\":"); json::format_string(out, mdc.trace_id[..]); }
+    if mdc.span_id.len > 0 { out.append(",\"span_id\":"); json::format_string(out, mdc.span_id[..]); }
+    if mdc.org_id.len > 0 { out.append(",\"org_id\":"); json::format_string(out, mdc.org_id[..]); }
+    if mdc.project_id.len > 0 { out.append(",\"project_id\":"); json::format_string(out, mdc.project_id[..]); }
+    if mdc.request_id.len > 0 { out.append(",\"request_id\":"); json::format_string(out, mdc.request_id[..]); }
+    if mdc.actor_id.len > 0 { out.append(",\"actor_id\":"); json::format_string(out, mdc.actor_id[..]); }
+    out.append(",\"msg\":"); json::format_string(out, safe_msg[..]);
+    if extra_key.len > 0 {
+        out.push(',');
+        json::format_string(out, extra_key);
+        out.push(':');
+        if cfg_is_sensitive_key(extra_key) {
+            out.append("\"[REDACTED]\"");
+        } else {
+            var sv: u8[>..] = [];
+            redact_secrets(extra_val, sv);
+            json::format_string(out, sv[..]);
+        }
+    }
+    out.append("}\n");
+    return true;
+}
+
+struct OtlpBatcher {
+    service: u8[..63] = "kboot",
+    max_batch: i64 = 64,
+    dropped: i64 = 0,
+    spans: OtlpSpan[>..<] = [],
+}
+
+fn otlp_batch_add(b: OtlpBatcher&, span: OtlpSpan) -> bool {
+    let cap = if b.max_batch > 0 { b.max_batch } else { 64 };
+    if b.spans.len >= cap {
+        b.dropped += 1;
+        return false;
+    }
+    b.spans.push(span);
+    return true;
+}
+
+// Render all buffered spans as a single standard OTLP/JSON ExportTraceServiceRequest payload.
+fn otlp_batch_render_json(b: const OtlpBatcher&, out: u8[>..]&) -> i64 {
+    out.append("{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":");
+    json::format_string(out, b.service[..]);
+    out.append("}}]},\"scopeSpans\":[{\"scope\":{\"name\":\"kboot\"},\"spans\":[");
+    for i in b.spans.len {
+        if i > 0 { out.push(','); }
+        let s = b.spans[i];
+        out.append("{\"traceId\":"); json::format_string(out, s.trace_id[..]);
+        out.append(",\"spanId\":"); json::format_string(out, s.span_id[..]);
+        if s.parent_span_id.len > 0 {
+            out.append(",\"parentSpanId\":"); json::format_string(out, s.parent_span_id[..]);
+        }
+        out.append(",\"name\":"); json::format_string(out, s.name[..]);
+        out.append(",\"startTimeUnixNano\":\""); format(out, s.start_ns);
+        out.append("\",\"endTimeUnixNano\":\""); format(out, s.end_ns);
+        out.append("\",\"status\":{\"code\":"); format(out, s.status_code);
+        out.push('}');
+        if s.attr_key.len > 0 {
+            out.append(",\"attributes\":[{\"key\":"); json::format_string(out, s.attr_key[..]);
+            out.append(",\"value\":{\"stringValue\":"); json::format_string(out, s.attr_val[..]);
+            out.append("}}]");
+        }
+        out.push('}');
+    }
+    out.append("]}]}]}");
+    return b.spans.len;
+}
+
+fn otlp_batch_clear(b: OtlpBatcher&) {
+    b.spans.clear();
+}

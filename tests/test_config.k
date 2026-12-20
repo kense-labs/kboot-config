@@ -223,5 +223,58 @@ fn main() {
     let flog = kboot_config::Logger { component: "fluent", min_level: kboot_config::LOG_ERROR + 10, json_format: true };
     flog.debug("d"); flog.info("i"); flog.warn("w"); flog.error("e");
 
+    // Kense OS OTLP span JSON, DB pool Prometheus export & secret-redacted diagnostics snapshot
+    let span = kboot_config::OtlpSpan {
+        trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+        span_id: "00f067aa0ba902b7",
+        parent_span_id: "1122334455667788",
+        name: "POST /v1/repos",
+        service: "khub",
+        start_ns: 1000,
+        end_ns: 2500,
+        status_code: 1,
+        attr_key: "kense.project",
+        attr_val: "orgA/app",
+    };
+    var otlp: u8[>..] = [];
+    kboot_config::otlp_span_format_json(span, otlp);
+    assert(find(otlp, "\"resourceSpans\"") >= 0 && find(otlp, "\"service.name\"") >= 0 && find(otlp, "orgA/app") >= 0);
+
+    var pbuf: u8[>..] = [];
+    kboot_config::metrics_append_pool_prometheus(2, 6, 42, 40, 1, 3, pbuf);
+    assert(find(pbuf, "kboot_db_pool_active_connections 2") >= 0 && find(pbuf, "kboot_db_pool_stale_releases_rejected_total 3") >= 0);
+
+    fc.set("JWT_SECRET", "top-secret-xyz").set("APP_ENV", "prod");
+    var diag: u8[>..] = [];
+    kboot_config::diagnostics_snapshot_json("khub", "1.0.0", fc, fm, diag);
+    assert(find(diag, "\"[REDACTED]\"") >= 0 && find(diag, "top-secret-xyz") < 0 && find(diag, "\"prod\"") >= 0);
+
+    // Dynamic Runtime Log Level + Request-Scoped MDC JSON Logging + OTLP Batcher
+    let mdc = kboot_config::MdcContext {
+        trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+        span_id: "00f067aa0ba902b7",
+        org_id: "orgA",
+        project_id: "hub",
+        request_id: "req_1",
+        actor_id: "alice",
+    };
+    let ml = kboot_config::Logger { component: "api", min_level: kboot_config::LOG_INFO, json_format: true };
+    var mline: u8[>..] = [];
+    assert(!kboot_config::log_mdc_format_json(ml, kboot_config::LOG_DEBUG, mdc, "dbg", "", "", mline));
+    kboot_config::log_set_runtime_level(kboot_config::LOG_DEBUG);
+    assert(kboot_config::log_get_runtime_level() == kboot_config::LOG_DEBUG);
+    assert(kboot_config::log_mdc_format_json(ml, kboot_config::LOG_DEBUG, mdc, "dbg", "api_token", "secret123", mline));
+    assert(find(mline[..], "\"org_id\":\"orgA\"") >= 0 && find(mline[..], "\"[REDACTED]\"") >= 0 && find(mline[..], "secret123") < 0);
+    kboot_config::log_set_runtime_level(-1);
+
+    var ob = kboot_config::OtlpBatcher { service: "khub", max_batch: 2, .. };
+    assert(kboot_config::otlp_batch_add(ob, span));
+    assert(kboot_config::otlp_batch_add(ob, span));
+    assert(!kboot_config::otlp_batch_add(ob, span) && ob.dropped == 1);
+    var ob_json: u8[>..] = [];
+    assert(kboot_config::otlp_batch_render_json(ob, ob_json) == 2 && find(ob_json[..], "\"resourceSpans\"") >= 0);
+    kboot_config::otlp_batch_clear(ob);
+    assert(ob.spans.len == 0);
+
     print("kboot_config tests passed");
 }
