@@ -276,5 +276,18 @@ fn main() {
     kboot_config::otlp_batch_clear(ob);
     assert(ob.spans.len == 0);
 
+    // P2: LatencyHist + Prometheus buckets + KMQ Lag Alert Evaluator
+    var lh = kboot_config::LatencyHist { name: "api_dur_us", .. };
+    kboot_config::hist_observe_us(lh, 500);
+    kboot_config::hist_observe_us(lh, 4000);
+    kboot_config::hist_observe_us(lh, 18000);
+    assert(lh.count == 3 && kboot_config::hist_quantile_upper_us(lh, 95) == 20000);
+    var hprom: u8[>..] = [];
+    kboot_config::hist_render_prometheus(lh, hprom);
+    assert(find(hprom[..], "api_dur_us_bucket{le=\"+Inf\"} 3") >= 0);
+    var alrt: u8[>..] = [];
+    assert(!kboot_config::obs_check_lag_alert("kmeter", "khub.events", 105, 100, 10, alrt));
+    assert(kboot_config::obs_check_lag_alert("kmeter", "khub.events", 125, 100, 10, alrt) && find(alrt[..], "\"lag\":25") >= 0);
+
     print("kboot_config tests passed");
 }

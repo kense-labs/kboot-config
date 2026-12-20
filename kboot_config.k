@@ -1048,3 +1048,62 @@ fn otlp_batch_render_json(b: const OtlpBatcher&, out: u8[>..]&) -> i64 {
 fn otlp_batch_clear(b: OtlpBatcher&) {
     b.spans.clear();
 }
+
+// ---------------------------------------------------------------------------
+// P2: Latency Histogram (P50/P95/P99 + Prometheus) & KMQ Lag Alert Evaluator
+// ---------------------------------------------------------------------------
+
+struct LatencyHist {
+    name: u8[..63] = "http_request_duration_us",
+    // Upper bounds (microseconds): 1ms, 5ms, 20ms, 100ms, 500ms, +Inf
+    buckets: i64[6] = [0; 6],
+    count: i64 = 0,
+    sum_us: i64 = 0,
+}
+
+fn hist_observe_us(h: LatencyHist&, dur_us: i64) {
+    let d = if dur_us < 0 { 0 } else { dur_us };
+    h.count += 1;
+    h.sum_us += d;
+    if d <= 1000 { h.buckets[0] += 1; }
+    if d <= 5000 { h.buckets[1] += 1; }
+    if d <= 20000 { h.buckets[2] += 1; }
+    if d <= 100000 { h.buckets[3] += 1; }
+    if d <= 500000 { h.buckets[4] += 1; }
+    h.buckets[5] += 1;
+}
+
+fn hist_quantile_upper_us(h: const LatencyHist&, pct: i64) -> i64 {
+    if h.count <= 0 { return 0; }
+    let target = (h.count * pct + 99) / 100;
+    let bounds: i64[6] = [1000, 5000, 20000, 100000, 500000, 1000000];
+    for i in 6 {
+        if h.buckets[i] >= target { return bounds[i]; }
+    }
+    return 1000000;
+}
+
+fn hist_render_prometheus(h: const LatencyHist&, out: u8[>..]&) {
+    let labels: const u8[:][6] = ["1000", "5000", "20000", "100000", "500000", "+Inf"];
+    format(out, "# TYPE ", h.name[..], " histogram\n");
+    for i in 6 {
+        format(out, h.name[..], "_bucket{le=\"", labels[i], "\"} ", h.buckets[i], "\n");
+    }
+    format(out, h.name[..], "_sum ", h.sum_us, "\n", h.name[..], "_count ", h.count, "\n");
+}
+
+// KObserve consumer lag evaluator: returns true and formats alert JSON when `latest_offset - committed_offset >= threshold`.
+fn obs_check_lag_alert(service: const u8[:], topic: const u8[:], latest_offset: i64,
+                       committed_offset: i64, threshold: i64, alert_json_out: u8[>..]&) -> bool {
+    let lag = if latest_offset > committed_offset { latest_offset - committed_offset } else { 0 };
+    if threshold <= 0 || lag < threshold { return false; }
+    alert_json_out.clear();
+    alert_json_out.append("{\"alert\":\"consumer_lag_high\",\"service\":");
+    json::format_string(alert_json_out, service);
+    alert_json_out.append(",\"topic\":");
+    json::format_string(alert_json_out, topic);
+    alert_json_out.append(",\"lag\":"); format(alert_json_out, lag);
+    alert_json_out.append(",\"threshold\":"); format(alert_json_out, threshold);
+    alert_json_out.push('}');
+    return true;
+}
