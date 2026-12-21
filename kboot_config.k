@@ -1549,7 +1549,7 @@ fn flag_load_from_config(set: FeatureFlagSet&, cfg: const Config&, prefix: const
                 var ok_num = v.len > 0 && v.len <= 3;
                 for j in v.len {
                     if v[j] < '0' || v[j] > '9' { ok_num = false; break; }
-                    pct = pct * 10 + ((v[j] - '0') as! i32);
+                    pct = pct * 10 + (v[j] - '0');
                 }
                 if ok_num && pct >= 0 && pct <= 100 {
                     if flag_set(set, name, pct > 0, pct) { loaded += 1; }
