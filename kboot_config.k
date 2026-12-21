@@ -1428,3 +1428,134 @@ decorator OnStart(name: const u8[:]) on async fn;
 decorator OnStartSync(name: const u8[:]) on fn;
 decorator OnShutdown(name: const u8[:]) on async fn;
 decorator OnShutdownSync(name: const u8[:]) on fn;
+
+// ---------------------------------------------------------------------------
+// Deterministic Feature Flags, Progressive Rollout & Kill-Switch (`FeatureFlagSet`)
+// ---------------------------------------------------------------------------
+
+struct FeatureFlag {
+    key: u8[..63] = "",
+    enabled: bool = false,
+    killed: bool = false,
+    rollout_pct: i32 = 0,
+    allow_csv: u8[..255] = "",
+}
+
+struct FeatureFlagSet {
+    flags: FeatureFlag[64] = [FeatureFlag { .. }; 64],
+    count: i32 = 0,
+    generation: i64 = 0,
+}
+
+// Deterministic 0..99 rollout bucket via FNV-1a 64-bit over `<flag_key>:<subject_id>`.
+fn flag_rollout_bucket(flag_key: const u8[:], subject_id: const u8[:]) -> i32 {
+    var h: u64 = 14695981039346656037;
+    let prime: u64 = 1099511628211;
+    for i in flag_key.len {
+        h ^= flag_key[i];
+        h *= prime;
+    }
+    h ^= ':';
+    h *= prime;
+    for i in subject_id.len {
+        h ^= subject_id[i];
+        h *= prime;
+    }
+    return (h % 100) as! i32;
+}
+
+fn flag_csv_contains(csv: const u8[:], needle: const u8[:]) -> bool {
+    if csv.len == 0 || needle.len == 0 { return false; }
+    var pos: i64 = 0;
+    while pos < csv.len {
+        var end = pos;
+        while end < csv.len && csv[end] != ',' { end += 1; }
+        let tok = trim(csv[pos..end]);
+        if tok == needle { return true; }
+        pos = end + 1;
+    }
+    return false;
+}
+
+fn flag_find_idx(set: const FeatureFlagSet&, key: const u8[:]) -> i32 {
+    for i in set.count {
+        if set.flags[i].key[..] == key { return i; }
+    }
+    return -1;
+}
+
+fn flag_set(set: FeatureFlagSet&, key: const u8[:], enabled: bool,
+            rollout_pct: i32 = 100, allow_csv: const u8[:] = "") -> bool {
+    if key.len == 0 { return false; }
+    let pct = if rollout_pct < 0 { 0 } else if rollout_pct > 100 { 100 } else { rollout_pct };
+    var idx = flag_find_idx(set, key);
+    if idx < 0 {
+        if set.count >= 64 { return false; }
+        idx = set.count;
+        set.count += 1;
+    }
+    set.flags[idx] = FeatureFlag {
+        key: clip_utf8(key, 63),
+        enabled: enabled,
+        killed: false,
+        rollout_pct: pct,
+        allow_csv: clip_utf8(allow_csv, 255),
+    };
+    set.generation += 1;
+    return true;
+}
+
+fn flag_kill(set: FeatureFlagSet&, key: const u8[:], killed: bool = true) -> bool {
+    let idx = flag_find_idx(set, key);
+    if idx < 0 { return false; }
+    set.flags[idx].killed = killed;
+    set.generation += 1;
+    return true;
+}
+
+fn flag_is_enabled(set: const FeatureFlagSet&, key: const u8[:], subject_id: const u8[:] = "") -> bool {
+    let idx = flag_find_idx(set, key);
+    if idx < 0 { return false; }
+    let f = set.flags[idx];
+    if f.killed || !f.enabled { return false; }
+    if subject_id.len > 0 && flag_csv_contains(f.allow_csv[..], subject_id) {
+        return true;
+    }
+    if f.rollout_pct <= 0 { return false; }
+    if f.rollout_pct >= 100 { return true; }
+    if subject_id.len == 0 { return false; }
+    return flag_rollout_bucket(key, subject_id) < f.rollout_pct;
+}
+
+// Load feature flags from Config keys prefixed with `prefix` (e.g. `FLAG_NEW_CHECKOUT=25`, `=on`, `=off`, `=kill`).
+fn flag_load_from_config(set: FeatureFlagSet&, cfg: const Config&, prefix: const u8[:] = "FLAG_") -> i32 {
+    var loaded: i32 = 0;
+    for i in cfg.entries.len {
+        let k = cfg.entries[i].key[..];
+        if starts_with(k, prefix) && k.len > prefix.len {
+            let name = k[prefix.len..];
+            let e = cfg.entries[i];
+            let v = trim(cfg.arena[e.val_off..e.val_off + e.val_len]);
+            if v == "kill" || v == "KILL" {
+                let _ = flag_set(set, name, false, 0);
+                let _ = flag_kill(set, name, true);
+                loaded += 1;
+            } else if v == "true" || v == "on" || v == "1" {
+                if flag_set(set, name, true, 100) { loaded += 1; }
+            } else if v == "false" || v == "off" || v == "0" {
+                if flag_set(set, name, false, 0) { loaded += 1; }
+            } else {
+                var pct: i32 = 0;
+                var ok_num = v.len > 0 && v.len <= 3;
+                for j in v.len {
+                    if v[j] < '0' || v[j] > '9' { ok_num = false; break; }
+                    pct = pct * 10 + ((v[j] - '0') as! i32);
+                }
+                if ok_num && pct >= 0 && pct <= 100 {
+                    if flag_set(set, name, pct > 0, pct) { loaded += 1; }
+                }
+            }
+        }
+    }
+    return loaded;
+}

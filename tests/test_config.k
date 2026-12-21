@@ -373,5 +373,37 @@ fn main() {
     assert(kboot_config::otlp_batch_render_json(sg_batch, sg_json) == 1);
     assert(find(sg_json[..], "\"POST /v1/orders\"") >= 0 && find(sg_json[..], child_tc.trace_id[..]) >= 0);
 
+    // Deterministic Feature Flags, Progressive Rollout, Allowlist & Kill-Switch
+    var ffs = kboot_config::FeatureFlagSet { .. };
+    assert(!kboot_config::flag_is_enabled(ffs, "missing.flag", "user_1"));
+    assert(kboot_config::flag_set(ffs, "billing.v2", true, 25, "org_vip,org_canary"));
+    assert(ffs.generation == 1);
+    // Allowlisted tenants always enabled regardless of rollout bucket
+    assert(kboot_config::flag_is_enabled(ffs, "billing.v2", "org_vip"));
+    assert(kboot_config::flag_is_enabled(ffs, "billing.v2", "org_canary"));
+    // Bucket determinism: same (flag, subject) always yields identical bucket in 0..99
+    let b1 = kboot_config::flag_rollout_bucket("billing.v2", "user_42");
+    let b2 = kboot_config::flag_rollout_bucket("billing.v2", "user_42");
+    assert(b1 == b2 && b1 >= 0 && b1 < 100);
+    // Monotonicity across 200 subjects: 25% rollout enables strictly between 10 and 90 subjects
+    var hits25: i32 = 0;
+    for idx in 0..200 {
+        var sid: u8[>..] = [];
+        format(sid, "u_", idx);
+        if kboot_config::flag_is_enabled(ffs, "billing.v2", sid[..]) { hits25 += 1; }
+    }
+    assert(hits25 > 10 && hits25 < 90);
+    // Emergency kill-switch overrides even allowlisted tenants!
+    assert(kboot_config::flag_kill(ffs, "billing.v2", true));
+    assert(!kboot_config::flag_is_enabled(ffs, "billing.v2", "org_vip"));
+    // Load from Config (`FLAG_*`)
+    var fcfg = kboot_config::Config { .. };
+    fcfg.set("FLAG_SEARCH_V2", "on");
+    fcfg.set("FLAG_PAYMENTS_KILL", "kill");
+    fcfg.set("FLAG_AI_BETA", "50");
+    assert(kboot_config::flag_load_from_config(ffs, fcfg) == 3);
+    assert(kboot_config::flag_is_enabled(ffs, "SEARCH_V2", "anyone"));
+    assert(!kboot_config::flag_is_enabled(ffs, "PAYMENTS_KILL", "anyone"));
+
     print("kboot_config tests passed");
 }
