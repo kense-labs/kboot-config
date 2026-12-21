@@ -1366,7 +1366,8 @@ fn obs_check_lag_alert(service: const u8[:], topic: const u8[:], latest_offset: 
 // Declarative `@HealthCheck` Actuator Probes & RAII `SpanGuard` (`using`)
 // ---------------------------------------------------------------------------
 
-decorator HealthCheck(name: const u8[:]) on fn;
+decorator HealthCheck(name: const u8[:]) on async fn;
+decorator HealthCheckSync(name: const u8[:]) on fn;
 
 struct SpanGuard {
     span: OtlpSpan = OtlpSpan { .. },
