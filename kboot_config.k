@@ -1361,3 +1361,63 @@ fn obs_check_lag_alert(service: const u8[:], topic: const u8[:], latest_offset: 
     alert_json_out.push('}');
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Declarative `@HealthCheck` Actuator Probes & RAII `SpanGuard` (`using`)
+// ---------------------------------------------------------------------------
+
+decorator HealthCheck(name: const u8[:]) on fn;
+
+struct SpanGuard {
+    span: OtlpSpan = OtlpSpan { .. },
+    start_mono_ns: i64 = 0,
+    finished: bool = false,
+}
+
+fn span_start(service: const u8[:], name: const u8[:], tc: const TraceContext&,
+              attr_key: const u8[:] = "", attr_val: const u8[:] = "") -> SpanGuard {
+    let now_wall = time_ns();
+    let now_mono = clock_ns();
+    return SpanGuard {
+        span: OtlpSpan {
+            trace_id: tc.trace_id,
+            span_id: tc.span_id,
+            parent_span_id: tc.parent_span_id,
+            name: clip_utf8(name, 127),
+            service: clip_utf8(service, 63),
+            start_ns: now_wall,
+            end_ns: now_wall,
+            status_code: 1,
+            attr_key: clip_utf8(attr_key, 63),
+            attr_val: clip_utf8(attr_val, 127),
+        },
+        start_mono_ns: now_mono,
+        finished: false,
+    };
+}
+
+fn span_mark_error(g: SpanGuard&, detail: const u8[:] = "") {
+    g.span.status_code = 2;
+    if detail.len > 0 && g.span.attr_key.len == 0 {
+        g.span.attr_key = "error.message";
+        g.span.attr_val = clip_utf8(detail, 127);
+    }
+}
+
+fn span_seal(g: SpanGuard&) {
+    if g.finished { return; }
+    let elapsed_ns = clock_ns() - g.start_mono_ns;
+    let dur_ns = if elapsed_ns > 0 { elapsed_ns } else { 0 };
+    g.span.end_ns = g.span.start_ns + dur_ns;
+    g.finished = true;
+    trace_record_span(g.span.name[..], g.start_mono_ns);
+}
+
+fn span_finish_into(g: SpanGuard&, batcher: OtlpBatcher&) -> bool {
+    span_seal(g);
+    return otlp_batch_add(batcher, g.span);
+}
+
+fn dispose(g: SpanGuard&) {
+    span_seal(g);
+}

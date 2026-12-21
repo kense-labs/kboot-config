@@ -354,5 +354,24 @@ fn main() {
     kboot_config::w3c_format_traceparent(child_tc, tp_out);
     assert(tp_out.len == 55 && starts_with(tp_out[..], "00-4bf92f3577b34da6a3ce929d0e0e4736-"));
 
+    // RAII `SpanGuard` (`using var sp = span_start(...)`) + OTLP batch recording
+    var sg_batch = kboot_config::OtlpBatcher { service: "orders-api", max_batch: 8, .. };
+    let calls_before = kboot_config::trace_get_call_count();
+    {
+        using var sp = kboot_config::span_start("orders-api", "POST /v1/orders", child_tc, "order.id", "ord_1");
+        assert(!sp.finished && sp.span.status_code == 1);
+        assert(kboot_config::span_finish_into(sp, sg_batch));
+        assert(sp.finished && sp.span.end_ns >= sp.span.start_ns);
+    }
+    {
+        using var sp_err = kboot_config::span_start("orders-api", "GET /v1/fail", child_tc);
+        kboot_config::span_mark_error(sp_err, "upstream timeout");
+        assert(sp_err.span.status_code == 2 && sp_err.span.attr_val[..] == "upstream timeout");
+    }
+    assert(kboot_config::trace_get_call_count() == calls_before + 2);
+    var sg_json: u8[>..] = [];
+    assert(kboot_config::otlp_batch_render_json(sg_batch, sg_json) == 1);
+    assert(find(sg_json[..], "\"POST /v1/orders\"") >= 0 && find(sg_json[..], child_tc.trace_id[..]) >= 0);
+
     print("kboot_config tests passed");
 }
