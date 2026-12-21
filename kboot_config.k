@@ -739,19 +739,19 @@ fn trace_record_span(label: const u8[:], start_ns: i64) {
     }
 }
 
-decorator Traced(label: const u8[:]) on fn {
-    wrap {
-        let _trace_t0 = clock_ns();
-        defer trace_record_span(label, _trace_t0);
-        next()
-    }
-}
-
-decorator TracedAsync(label: const u8[:]) on async fn {
+decorator Traced(label: const u8[:]) on async fn {
     wrap {
         let _trace_t0 = clock_ns();
         defer trace_record_span(label, _trace_t0);
         return await next();
+    }
+}
+
+decorator TracedSync(label: const u8[:]) on fn {
+    wrap {
+        let _trace_t0 = clock_ns();
+        defer trace_record_span(label, _trace_t0);
+        next()
     }
 }
 

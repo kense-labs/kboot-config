@@ -1,6 +1,17 @@
 import std;
 import kboot_config from "..";
 
+@kboot_config::Traced("async_traced_op")
+async fn traced_async_add(a: i64, b: i64) -> i64 {
+    await yield_now();
+    return a + b;
+}
+
+@kboot_config::TracedSync("sync_traced_op")
+fn traced_sync_add(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
 fn main() {
     var cfg = kboot_config::Config { .. };
     let sample = """
@@ -288,6 +299,12 @@ fn main() {
     var alrt: u8[>..] = [];
     assert(!kboot_config::obs_check_lag_alert("kmeter", "khub.events", 105, 100, 10, alrt));
     assert(kboot_config::obs_check_lag_alert("kmeter", "khub.events", 125, 100, 10, alrt) && find(alrt[..], "\"lag\":25") >= 0);
+
+    // Async-first @Traced + sync @TracedSync decorators
+    let t_before = kboot_config::trace_get_call_count();
+    assert(traced_async_add(20, 22).join() == 42);
+    assert(traced_sync_add(10, 5) == 15);
+    assert(kboot_config::trace_get_call_count() == t_before + 2);
 
     print("kboot_config tests passed");
 }
