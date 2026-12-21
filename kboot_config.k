@@ -1422,3 +1422,9 @@ fn span_finish_into(g: SpanGuard&, batcher: OtlpBatcher&) -> bool {
 fn dispose(g: SpanGuard&) {
     span_seal(g);
 }
+
+// Declarative Async-First Application Lifecycle Hooks (`namespace kboot_lifecycle`)
+decorator OnStart(name: const u8[:]) on async fn;
+decorator OnStartSync(name: const u8[:]) on fn;
+decorator OnShutdown(name: const u8[:]) on async fn;
+decorator OnShutdownSync(name: const u8[:]) on fn;
