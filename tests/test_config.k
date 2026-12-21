@@ -181,6 +181,10 @@ fn main() {
     kboot_config::log_emit(l_w, kboot_config::LOG_INFO, "suppressed", "");
     kboot_config::log_emit(l_w, kboot_config::LOG_WARN, "warn-msg", "tr1");
     kboot_config::log_emit(l_w, kboot_config::LOG_ERROR, "err-msg", "tr2");
+    var loc_json: u8[>..] = [];
+    let l_loc = kboot_config::Logger { component: "loc", min_level: kboot_config::LOG_INFO, json_format: true };
+    kboot_config::log_format_loc(l_loc, kboot_config::LOG_INFO, "callsite", "trc_loc", loc_json);
+    assert(find(loc_json[..], "\"file\":\"test_config.k\"") >= 0 && find(loc_json[..], "\"line\":") >= 0);
 
     var m_w1 = kboot_config::Metrics { .. };
     for i in 24 {

@@ -458,14 +458,16 @@ struct Logger {
     json_format: bool = true,
 }
 
-fn level_name(lvl: i32) -> const u8[:] {
+checkfree fn level_name(lvl: i32) -> const u8[:] {
     if lvl <= LOG_DEBUG { return "DEBUG"; }
     if lvl <= LOG_INFO { return "INFO"; }
     if lvl <= LOG_WARN { return "WARN"; }
     return "ERROR";
 }
 
-fn log_format(l: const Logger&, level: i32, msg: const u8[:], trace_id: const u8[:], out: u8[>..]&) {
+// Structured log formatter with zero-cost K compile-time call-site `src_file()` / `src_line()`.
+fn log_format_loc(l: const Logger&, level: i32, msg: const u8[:], trace_id: const u8[:],
+                  out: u8[>..]&, file: const u8[:] = src_file(), line: i64 = src_line()) {
     var safe_msg: u8[>..] = [];
     redact_secrets(msg, safe_msg);
     var safe_trace: u8[>..] = [];
@@ -478,6 +480,12 @@ fn log_format(l: const Logger&, level: i32, msg: const u8[:], trace_id: const u8
         json::format_string(out, level_name(level));
         out.append(",\"component\":");
         json::format_string(out, l.component[..]);
+        if file.len > 0 {
+            out.append(",\"file\":");
+            json::format_string(out, file);
+            out.append(",\"line\":");
+            json::format_int(out, line);
+        }
         if safe_trace.len > 0 {
             out.append(",\"trace_id\":");
             json::format_string(out, safe_trace[..]);
@@ -490,6 +498,12 @@ fn log_format(l: const Logger&, level: i32, msg: const u8[:], trace_id: const u8
         out.append(level_name(level));
         out.append("] ");
         append_log_plain_sanitized(l.component[..], out);
+        if file.len > 0 {
+            out.push(' ');
+            append_log_plain_sanitized(file, out);
+            out.push(':');
+            format(out, line);
+        }
         if safe_trace.len > 0 {
             out.append(" trace=");
             append_log_plain_sanitized(safe_trace[..], out);
@@ -500,11 +514,20 @@ fn log_format(l: const Logger&, level: i32, msg: const u8[:], trace_id: const u8
     }
 }
 
-fn log_emit(l: const Logger&, level: i32, msg: const u8[:], trace_id: const u8[:]) {
+fn log_format(l: const Logger&, level: i32, msg: const u8[:], trace_id: const u8[:], out: u8[>..]&) {
+    log_format_loc(l, level, msg, trace_id, out, "", 0);
+}
+
+fn log_emit_loc(l: const Logger&, level: i32, msg: const u8[:], trace_id: const u8[:],
+                file: const u8[:] = src_file(), line: i64 = src_line()) {
     if level < l.min_level { return; }
-    var line: u8[>..] = [];
-    log_format(l, level, msg, trace_id, line);
-    write_stderr(line[..]);
+    var buf: u8[>..] = [];
+    log_format_loc(l, level, msg, trace_id, buf, file, line);
+    write_stderr(buf[..]);
+}
+
+fn log_emit(l: const Logger&, level: i32, msg: const u8[:], trace_id: const u8[:]) {
+    log_emit_loc(l, level, msg, trace_id, "", 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -677,11 +700,11 @@ struct LatencyHistogram {
     count: i64 = 0,
 }
 
-fn hist_observe_us(h: LatencyHistogram&, us: i64) {
+checkfree fn hist_observe_us(h: LatencyHistogram&, us: i64) {
     let v = if us > 0 { us } else { 0 };
     h.sum_us = sat_add_i64(h.sum_us, v);
     h.count = sat_add_i64(h.count, 1);
-    for i in 7 {
+    for i in 0..7 {
         if v <= HIST_BOUNDS_US[i] { h.buckets[i] = sat_add_i64(h.buckets[i], 1); }
     }
     h.buckets[7] = sat_add_i64(h.buckets[7], 1);
@@ -823,10 +846,22 @@ fn render_prometheus(h: const LatencyHistogram&, name: const u8[:], out: u8[>..]
     hist_render_prometheus(h, name, out);
 }
 
-fn debug(l: Logger, msg: const u8[:], trace_id: const u8[:] = "") { log_emit(l, LOG_DEBUG, msg, trace_id); }
-fn info(l: Logger, msg: const u8[:], trace_id: const u8[:] = "") { log_emit(l, LOG_INFO, msg, trace_id); }
-fn warn(l: Logger, msg: const u8[:], trace_id: const u8[:] = "") { log_emit(l, LOG_WARN, msg, trace_id); }
-fn error(l: Logger, msg: const u8[:], trace_id: const u8[:] = "") { log_emit(l, LOG_ERROR, msg, trace_id); }
+fn debug(l: Logger, msg: const u8[:], trace_id: const u8[:] = "",
+         file: const u8[:] = src_file(), line: i64 = src_line()) {
+    log_emit_loc(l, LOG_DEBUG, msg, trace_id, file, line);
+}
+fn info(l: Logger, msg: const u8[:], trace_id: const u8[:] = "",
+        file: const u8[:] = src_file(), line: i64 = src_line()) {
+    log_emit_loc(l, LOG_INFO, msg, trace_id, file, line);
+}
+fn warn(l: Logger, msg: const u8[:], trace_id: const u8[:] = "",
+        file: const u8[:] = src_file(), line: i64 = src_line()) {
+    log_emit_loc(l, LOG_WARN, msg, trace_id, file, line);
+}
+fn error(l: Logger, msg: const u8[:], trace_id: const u8[:] = "",
+         file: const u8[:] = src_file(), line: i64 = src_line()) {
+    log_emit_loc(l, LOG_ERROR, msg, trace_id, file, line);
+}
 
 // ---------------------------------------------------------------------------
 // Kense OS Observability: OTLP/JSON Spans, Pool Prometheus Export & Diagnostics
