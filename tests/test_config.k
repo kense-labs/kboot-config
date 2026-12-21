@@ -12,6 +12,73 @@ fn traced_sync_add(a: i64, b: i64) -> i64 {
     return a + b;
 }
 
+@kboot_config::Timed("billing.compute_tax")
+@kboot_config::AuditLog("billing.compute_tax")
+async fn aop_compute_tax_async(cents: i64) -> i64 {
+    await yield_now();
+    return cents / 10;
+}
+
+@kboot_config::TimedSync("billing.fee")
+@kboot_config::AuditLogSync("billing.fee")
+fn aop_compute_fee_sync(cents: i64) -> i64 {
+    return cents / 20;
+}
+
+struct DiTestCfg {
+    dsn: u8[..63] = "postgres://prod",
+    sender: u8[..63] = "noreply@kense.ai",
+}
+
+struct DiDb {
+    dsn: u8[..63] = "",
+    is_mock: bool = false,
+}
+
+struct DiMailer {
+    sender: u8[..63] = "",
+    ready: bool = false,
+}
+
+@kboot_config::ProvideSync("primary_db")
+fn kboot_providers::make_db(cfg: const DiTestCfg&) -> DiDb {
+    return DiDb { dsn: cfg.dsn, is_mock: false };
+}
+
+@kboot_config::Provide("mailer")
+async fn kboot_providers::make_mailer(cfg: const DiTestCfg&) -> DiMailer {
+    await yield_now();
+    return DiMailer { sender: cfg.sender, ready: true };
+}
+
+@kboot_config::ProvideSync("mock_db")
+fn kboot_providers::make_real_mock_db(cfg: const DiTestCfg&) -> DiDb {
+    return DiDb { dsn: cfg.dsn, is_mock: false };
+}
+
+@kboot_config::Override("mock_db")
+fn kboot_overrides::override_mock_db(cfg: const DiTestCfg&) -> DiDb {
+    let _ = cfg;
+    return DiDb { dsn: "sqlite::memory:", is_mock: true };
+}
+
+@kboot_config::Injectable("singleton")
+struct kboot_services::OrderRepo {
+    @kboot_config::Inject("primary_db") db: DiDb = DiDb { .. },
+}
+
+@kboot_config::Injectable("singleton")
+struct kboot_services::OrderService {
+    @kboot_config::Inject("primary_db") db: DiDb = DiDb { .. },
+    @kboot_config::Inject("mailer") mailer: DiMailer = DiMailer { .. },
+    @kboot_config::Inject("") repo: kboot_services::OrderRepo = kboot_services::OrderRepo { .. },
+}
+
+@kboot_config::Injectable("scoped")
+struct kboot_services::TestOrderService {
+    @kboot_config::Inject("mock_db") db: DiDb = DiDb { .. },
+}
+
 @kboot_config::ConfigProps("DB")
 struct DbPropsTest {
     @kboot_config::ConfigRequired
@@ -404,6 +471,57 @@ fn main() {
     assert(kboot_config::flag_load_from_config(ffs, fcfg) == 3);
     assert(kboot_config::flag_is_enabled(ffs, "SEARCH_V2", "anyone"));
     assert(!kboot_config::flag_is_enabled(ffs, "PAYMENTS_KILL", "anyone"));
+
+    // Compile-Time AOP (`@Timed` / `@TimedSync` + `@AuditLog` / `@AuditLogSync`)
+    kboot_config::aop_reset_stats();
+    assert(aop_compute_tax_async(1000).join() == 100);
+    assert(aop_compute_fee_sync(1000) == 50);
+    assert(kboot_config::aop_timed_count() == 2 && kboot_config::aop_timed_last_ns() > 0 && kboot_config::aop_timed_total_ns() >= kboot_config::aop_timed_last_ns());
+    assert(kboot_config::aop_audit_count() == 2);
+
+    // Compile-Time Zero-Reflection `@Injectable` DI (Async + Sync + @Override + Cycle Detection + Introspection)
+    {
+        let dcfg = DiTestCfg { .. };
+        using var di = kboot_config::di_session_open();
+        let svc, ok = kboot_config::di_resolve<kboot_services::OrderService>(dcfg, di).join();
+        assert(ok);
+        assert(svc.db.dsn[..] == "postgres://prod" && !svc.db.is_mock);
+        assert(svc.mailer.ready && svc.mailer.sender[..] == "noreply@kense.ai");
+        assert(svc.repo.db.dsn[..] == "postgres://prod");
+        var st: i32 = -1; var res: i64 = 0; var ovr: i64 = 0; var md: i64 = 0;
+        kboot_config::di_session_stats(di, st, res, ovr, md);
+        assert(st == kboot_config::DI_OK && res == 4 && ovr == 0 && md == 2);
+
+        // `@Override` mock takes strict precedence over production `@ProvideSync`
+        using var di_mock = kboot_config::di_session_open();
+        let msvc, mok = kboot_config::di_resolve_sync<kboot_services::TestOrderService>(dcfg, di_mock);
+        assert(mok && msvc.db.is_mock && msvc.db.dsn[..] == "sqlite::memory:");
+        kboot_config::di_session_stats(di_mock, st, res, ovr, md);
+        assert(st == kboot_config::DI_OK && ovr == 1);
+
+        // One-line `di_wire` convenience wrapper
+        let svc2, ok2 = kboot_config::di_wire<kboot_services::OrderService>(dcfg).join();
+        assert(ok2 && svc2.repo.db.dsn[..] == "postgres://prod");
+
+        // Active-stack cycle detection (`A -> B -> A` returns DI_ERR_CYCLE immediately!)
+        using var di_cyc = kboot_config::di_session_open();
+        assert(kboot_config::di_push_key(di_cyc, "svc_a") == kboot_config::DI_OK);
+        assert(kboot_config::di_push_key(di_cyc, "svc_b") == kboot_config::DI_OK);
+        assert(kboot_config::di_push_key(di_cyc, "svc_a") == kboot_config::DI_ERR_CYCLE);
+        kboot_config::di_pop_key(di_cyc);
+        kboot_config::di_pop_key(di_cyc);
+        // Once popped, resolving `svc_a` cleanly succeeds again!
+        assert(kboot_config::di_push_key(di_cyc, "svc_a") == kboot_config::DI_OK);
+        kboot_config::di_pop_key(di_cyc);
+
+        // Compile-time graph introspection JSON
+        var graph_json: u8[>..] = [];
+        let gcnt = kboot_config::di_describe_graph_json(graph_json);
+        assert(gcnt >= 6);
+        assert(find(graph_json[..], "OrderService") >= 0);
+        assert(find(graph_json[..], "\"token\":\"primary_db\"") >= 0);
+        assert(find(graph_json[..], "\"token\":\"mock_db\"") >= 0);
+    }
 
     print("kboot_config tests passed");
 }

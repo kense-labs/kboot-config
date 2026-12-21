@@ -1559,3 +1559,435 @@ fn flag_load_from_config(set: FeatureFlagSet&, cfg: const Config&, prefix: const
     }
     return loaded;
 }
+
+// ---------------------------------------------------------------------------
+// Compile-Time AOP Decorators: `@Timed` / `@TimedSync` & `@AuditLog` / `@AuditLogSync`
+// (Zero-reflection `wrap { await next() }` / `wrap { next() }` aspects)
+// ---------------------------------------------------------------------------
+
+// Atomic AOP telemetry slab (6 x i64 words = 48 bytes):
+// [0]=timed_count, [1]=timed_last_ns, [2]=timed_total_ns,
+// [3]=audit_count, [4]=audit_last_ns, [5]=audit_log_enabled
+var g_aop_slab: u64 = 0;
+
+fn aop_slab() -> u64 {
+    if g_aop_slab == 0 {
+        let p = ffi::alloc(48);
+        if p != 0 {
+            for i in 6 { ffi::atomic_store_i64(p + (i as u64) * 8, 0); }
+            g_aop_slab = p;
+        }
+    }
+    return g_aop_slab;
+}
+
+fn aop_reset_stats() {
+    let p = aop_slab();
+    if p == 0 { return; }
+    for i in 5 { ffi::atomic_store_i64(p + (i as u64) * 8, 0); }
+}
+
+fn aop_set_audit_logging(enabled: bool) {
+    let p = aop_slab();
+    if p != 0 { ffi::atomic_store_i64(p + 40, if enabled { 1 } else { 0 }); }
+}
+
+fn aop_timed_count() -> i64 {
+    let p = aop_slab();
+    return if p != 0 { ffi::atomic_load_i64(p + 0) } else { 0 };
+}
+
+fn aop_timed_last_ns() -> i64 {
+    let p = aop_slab();
+    return if p != 0 { ffi::atomic_load_i64(p + 8) } else { 0 };
+}
+
+fn aop_timed_total_ns() -> i64 {
+    let p = aop_slab();
+    return if p != 0 { ffi::atomic_load_i64(p + 16) } else { 0 };
+}
+
+fn aop_audit_count() -> i64 {
+    let p = aop_slab();
+    return if p != 0 { ffi::atomic_load_i64(p + 24) } else { 0 };
+}
+
+fn aop_record_timed(metric: const u8[:], start_ns: i64) {
+    let _ = metric;
+    let dt = clock_ns() - start_ns;
+    let dur = if dt > 0 { dt } else { 1 };
+    let p = aop_slab();
+    if p != 0 {
+        let _ = ffi::atomic_add_i64(p + 0, 1);
+        ffi::atomic_store_i64(p + 8, dur);
+        let _ = ffi::atomic_add_i64(p + 16, dur);
+    }
+}
+
+fn aop_record_audit(action: const u8[:], start_ns: i64) {
+    let dt = clock_ns() - start_ns;
+    let dur = if dt > 0 { dt } else { 1 };
+    let p = aop_slab();
+    if p != 0 {
+        let _ = ffi::atomic_add_i64(p + 24, 1);
+        ffi::atomic_store_i64(p + 32, dur);
+        if ffi::atomic_load_i64(p + 40) != 0 {
+            var msg: u8[>..] = [];
+            format(msg, "audit_action=", action, " duration_ns=", dur);
+            let l = Logger { component: "kboot_audit", min_level: LOG_INFO, json_format: true };
+            log_emit(l, LOG_INFO, msg[..], "");
+        }
+    }
+}
+
+decorator Timed(metric: const u8[:]) on async fn {
+    wrap {
+        let _timed_t0 = clock_ns();
+        defer aop_record_timed(metric, _timed_t0);
+        return await next();
+    }
+}
+
+decorator TimedSync(metric: const u8[:]) on fn {
+    wrap {
+        let _timed_t0 = clock_ns();
+        defer aop_record_timed(metric, _timed_t0);
+        next()
+    }
+}
+
+decorator AuditLog(action: const u8[:]) on async fn {
+    wrap {
+        let _audit_t0 = clock_ns();
+        defer aop_record_audit(action, _audit_t0);
+        return await next();
+    }
+}
+
+decorator AuditLogSync(action: const u8[:]) on fn {
+    wrap {
+        let _audit_t0 = clock_ns();
+        defer aop_record_audit(action, _audit_t0);
+        next()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compile-Time Zero-Reflection Dependency Injection (`@Injectable` / `@Inject`
+// / `@Provide` / `@ProvideSync` / `@Override`)
+// Formally verified by specs/tla/DiGraphResolution.tla
+// ---------------------------------------------------------------------------
+
+decorator Injectable(scope: const u8[:]) on struct;
+decorator Inject(token: const u8[:]) on field;
+decorator Provide(token: const u8[:]) on async fn;
+decorator ProvideSync(token: const u8[:]) on fn;
+decorator Override(token: const u8[:]) on fn;
+
+const DI_OK: i32 = 0;
+const DI_ERR_NOT_FOUND: i32 = 1;
+const DI_ERR_CYCLE: i32 = 2;
+const DI_ERR_MAX_DEPTH: i32 = 3;
+const DI_ERR_INVALID_SCOPE: i32 = 4;
+const DI_MAX_DEPTH: i64 = 16;
+
+// Slab layout (24 x i64 words = 192 bytes):
+// [0]=status, [1]=depth, [2]=max_depth_seen, [3]=resolved_count, [4]=overrides_used,
+// [5]=closed, [6..21]=active_stack[16] (FNV-1a hashes for cycle detection)
+struct DiSession {
+    ptr: u64 = 0,
+}
+
+fn di_key_hash(key: const u8[:]) -> i64 {
+    var h: u64 = 14695981039346656037;
+    let prime: u64 = 1099511628211;
+    for i in key.len {
+        h ^= key[i];
+        h *= prime;
+    }
+    let signed = (h & 0x7FFFFFFFFFFFFFFF) as! i64;
+    return if signed == 0 { 1 } else { signed };
+}
+
+fn di_valid_scope(scope: const u8[:]) -> bool {
+    return scope == "singleton" || scope == "scoped" || scope == "transient";
+}
+
+fn di_session_open() -> DiSession {
+    let p = ffi::alloc(192);
+    if p == 0 { return DiSession { ptr: 0 }; }
+    for i in 24 { ffi::atomic_store_i64(p + (i as u64) * 8, 0); }
+    return DiSession { ptr: p };
+}
+
+fn di_session_close(s: DiSession&) {
+    if s.ptr == 0 { return; }
+    let p = s.ptr;
+    s.ptr = 0;
+    ffi::atomic_store_i64(p + 40, 1);
+    ffi::free(p);
+}
+
+fn dispose(s: DiSession&) {
+    di_session_close(s);
+}
+
+fn di_session_stats(s: DiSession, status_out: i32&, resolved_out: i64&,
+                    overrides_out: i64&, max_depth_out: i64&) {
+    if s.ptr == 0 {
+        status_out = DI_ERR_NOT_FOUND; resolved_out = 0; overrides_out = 0; max_depth_out = 0;
+        return;
+    }
+    status_out = ffi::atomic_load_i64(s.ptr + 0) as! i32;
+    max_depth_out = ffi::atomic_load_i64(s.ptr + 16);
+    resolved_out = ffi::atomic_load_i64(s.ptr + 24);
+    overrides_out = ffi::atomic_load_i64(s.ptr + 32);
+}
+
+fn di_set_status(s: DiSession, st: i32) {
+    if s.ptr != 0 && ffi::atomic_load_i64(s.ptr + 0) == DI_OK {
+        ffi::atomic_store_i64(s.ptr + 0, st);
+    }
+}
+
+// Push a resolution key onto the active DFS stack; rejects cycles (`DI_ERR_CYCLE`)
+// and depth overflow (`DI_ERR_MAX_DEPTH`).
+fn di_push_key(s: DiSession, key: const u8[:]) -> i32 {
+    if s.ptr == 0 || ffi::atomic_load_i64(s.ptr + 40) != 0 { return DI_ERR_NOT_FOUND; }
+    let kh = di_key_hash(key);
+    let d = ffi::atomic_load_i64(s.ptr + 8);
+    for i in d {
+        if ffi::atomic_load_i64(s.ptr + (6 + (i as u64)) * 8) == kh {
+            di_set_status(s, DI_ERR_CYCLE);
+            return DI_ERR_CYCLE;
+        }
+    }
+    if d >= DI_MAX_DEPTH {
+        di_set_status(s, DI_ERR_MAX_DEPTH);
+        return DI_ERR_MAX_DEPTH;
+    }
+    ffi::atomic_store_i64(s.ptr + (6 + (d as u64)) * 8, kh);
+    let nd = d + 1;
+    ffi::atomic_store_i64(s.ptr + 8, nd);
+    if nd > ffi::atomic_load_i64(s.ptr + 16) {
+        ffi::atomic_store_i64(s.ptr + 16, nd);
+    }
+    return DI_OK;
+}
+
+fn di_pop_key(s: DiSession) {
+    if s.ptr == 0 { return; }
+    let d = ffi::atomic_load_i64(s.ptr + 8);
+    if d > 0 {
+        let nd = d - 1;
+        ffi::atomic_store_i64(s.ptr + (6 + (nd as u64)) * 8, 0);
+        ffi::atomic_store_i64(s.ptr + 8, nd);
+    }
+}
+
+fn di_assign_if_same<Dst, Src>(dst: Dst&, val: Src) -> bool {
+    const if same<Dst, Src> {
+        dst = val;
+        return true;
+    }
+    let _ = dst; let _ = val;
+    return false;
+}
+
+async fn di_resolve_injectable<T, Cfg>(cfg: const Cfg&, di: DiSession) -> T, bool {
+    var out = default<T>();
+    const for <SName, SType, SMeta> in decorated<Injectable, namespace kboot_services> {
+        const if same<T, SType> {
+            if !di_valid_scope(SMeta.scope) {
+                di_set_status(di, DI_ERR_INVALID_SCOPE);
+                return out, false;
+            }
+            if di_push_key(di, SName) != DI_OK { return out, false; }
+            defer di_pop_key(di);
+            let val, ok = await di_resolve<SType>(cfg, di);
+            if ok && di_assign_if_same(out, val) {
+                if di.ptr != 0 { let _ = ffi::atomic_add_i64(di.ptr + 24, 1); }
+                return out, true;
+            }
+            return out, false;
+        }
+    }
+    di_set_status(di, DI_ERR_NOT_FOUND);
+    return out, false;
+}
+
+async fn di_resolve_field<F, Cfg>(cfg: const Cfg&, witness: F, token: const u8[:], di: DiSession) -> F, bool {
+    var out = witness;
+    if token.len > 0 {
+        if di_push_key(di, token) != DI_OK { return out, false; }
+        defer di_pop_key(di);
+        // 1. Test / environment `@Override` mocks take strict precedence over production providers
+        const for <OName, OFactory, OMeta> in decorated<Override, namespace kboot_overrides> {
+            let _ = OName;
+            if OMeta.token == token {
+                let cand = OFactory(cfg);
+                if di_assign_if_same(out, cand) {
+                    if di.ptr != 0 {
+                        let _ = ffi::atomic_add_i64(di.ptr + 24, 1);
+                        let _ = ffi::atomic_add_i64(di.ptr + 32, 1);
+                    }
+                    return out, true;
+                }
+            }
+        }
+        // 2. Sync `@ProvideSync` factory in `namespace kboot_providers`
+        const for <PName, Factory, PMeta> in decorated<ProvideSync, namespace kboot_providers> {
+            let _ = PName;
+            if PMeta.token == token {
+                let cand = Factory(cfg);
+                if di_assign_if_same(out, cand) {
+                    if di.ptr != 0 { let _ = ffi::atomic_add_i64(di.ptr + 24, 1); }
+                    return out, true;
+                }
+            }
+        }
+        // 3. Async-First `@Provide` factory in `namespace kboot_providers`
+        const for <PName, Factory, PMeta> in decorated<Provide, namespace kboot_providers> {
+            let _ = PName;
+            if PMeta.token == token {
+                let cand = await Factory(cfg);
+                if di_assign_if_same(out, cand) {
+                    if di.ptr != 0 { let _ = ffi::atomic_add_i64(di.ptr + 24, 1); }
+                    return out, true;
+                }
+            }
+        }
+        di_set_status(di, DI_ERR_NOT_FOUND);
+        return out, false;
+    }
+    return await di_resolve_injectable<F>(cfg, di);
+}
+
+// Async-First compile-time DI resolution for any `@Injectable` struct (or root `AppCtx` with `@Inject` fields).
+async fn di_resolve<T, Cfg>(cfg: const Cfg&, di: DiSession) -> T, bool {
+    var out = default<T>();
+    const for <FName, A, FMeta> in decorated<Inject, T> {
+        let _ = FName;
+        let val, ok = await di_resolve_field(cfg, out.A, FMeta.token, di);
+        if !ok { return out, false; }
+        out.A = val;
+    }
+    return out, true;
+}
+
+// One-line Async-First DI wiring convenience wrapper with RAII `DiSession` cleanup.
+async fn di_wire<T, Cfg>(cfg: const Cfg&) -> T, bool {
+    using var di = di_session_open();
+    return await di_resolve<T>(cfg, di);
+}
+
+// Synchronous escape hatch (`*Sync`) for `@Override` + `@ProvideSync` + `@Injectable` graphs.
+fn di_resolve_injectable_sync<T, Cfg>(cfg: const Cfg&, di: DiSession) -> T, bool {
+    var out = default<T>();
+    const for <SName, SType, SMeta> in decorated<Injectable, namespace kboot_services> {
+        const if same<T, SType> {
+            if !di_valid_scope(SMeta.scope) {
+                di_set_status(di, DI_ERR_INVALID_SCOPE);
+                return out, false;
+            }
+            if di_push_key(di, SName) != DI_OK { return out, false; }
+            defer di_pop_key(di);
+            let val, ok = di_resolve_sync<SType>(cfg, di);
+            if ok && di_assign_if_same(out, val) {
+                if di.ptr != 0 { let _ = ffi::atomic_add_i64(di.ptr + 24, 1); }
+                return out, true;
+            }
+            return out, false;
+        }
+    }
+    di_set_status(di, DI_ERR_NOT_FOUND);
+    return out, false;
+}
+
+fn di_resolve_field_sync<F, Cfg>(cfg: const Cfg&, witness: F, token: const u8[:], di: DiSession) -> F, bool {
+    var out = witness;
+    if token.len > 0 {
+        if di_push_key(di, token) != DI_OK { return out, false; }
+        defer di_pop_key(di);
+        const for <OName, OFactory, OMeta> in decorated<Override, namespace kboot_overrides> {
+            let _ = OName;
+            if OMeta.token == token {
+                let cand = OFactory(cfg);
+                if di_assign_if_same(out, cand) {
+                    if di.ptr != 0 {
+                        let _ = ffi::atomic_add_i64(di.ptr + 24, 1);
+                        let _ = ffi::atomic_add_i64(di.ptr + 32, 1);
+                    }
+                    return out, true;
+                }
+            }
+        }
+        const for <PName, Factory, PMeta> in decorated<ProvideSync, namespace kboot_providers> {
+            let _ = PName;
+            if PMeta.token == token {
+                let cand = Factory(cfg);
+                if di_assign_if_same(out, cand) {
+                    if di.ptr != 0 { let _ = ffi::atomic_add_i64(di.ptr + 24, 1); }
+                    return out, true;
+                }
+            }
+        }
+        di_set_status(di, DI_ERR_NOT_FOUND);
+        return out, false;
+    }
+    return di_resolve_injectable_sync<F>(cfg, di);
+}
+
+fn di_resolve_sync<T, Cfg>(cfg: const Cfg&, di: DiSession) -> T, bool {
+    var out = default<T>();
+    const for <FName, A, FMeta> in decorated<Inject, T> {
+        let _ = FName;
+        let val, ok = di_resolve_field_sync(cfg, out.A, FMeta.token, di);
+        if !ok { return out, false; }
+        out.A = val;
+    }
+    return out, true;
+}
+
+fn di_wire_sync<T, Cfg>(cfg: const Cfg&) -> T, bool {
+    using var di = di_session_open();
+    return di_resolve_sync<T>(cfg, di);
+}
+
+// Compile-time DI graph introspection manifest (zero runtime reflection).
+fn di_describe_graph_json(out: u8[>..]&) -> i64 {
+    out.clear();
+    var total: i64 = 0;
+    out.append("{\"services\":[");
+    var first_s = true;
+    const for <SName, SType, SMeta> in decorated<Injectable, namespace kboot_services> {
+        if !first_s { out.push(','); }
+        first_s = false;
+        format(out, "{\"name\":\"", SName, "\",\"scope\":\"", SMeta.scope, "\"}");
+        total += 1;
+    }
+    out.append("],\"providers\":[");
+    var first_p = true;
+    const for <PName, Factory, PMeta> in decorated<Provide, namespace kboot_providers> {
+        if !first_p { out.push(','); }
+        first_p = false;
+        format(out, "{\"name\":\"", PName, "\",\"token\":\"", PMeta.token, "\",\"async\":true}");
+        total += 1;
+    }
+    const for <PName, Factory, PMeta> in decorated<ProvideSync, namespace kboot_providers> {
+        if !first_p { out.push(','); }
+        first_p = false;
+        format(out, "{\"name\":\"", PName, "\",\"token\":\"", PMeta.token, "\",\"async\":false}");
+        total += 1;
+    }
+    out.append("],\"overrides\":[");
+    var first_o = true;
+    const for <OName, OFactory, OMeta> in decorated<Override, namespace kboot_overrides> {
+        if !first_o { out.push(','); }
+        first_o = false;
+        format(out, "{\"name\":\"", OName, "\",\"token\":\"", OMeta.token, "\"}");
+        total += 1;
+    }
+    out.append("]}");
+    return total;
+}
