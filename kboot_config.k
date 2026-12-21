@@ -1127,6 +1127,225 @@ fn hist_render_prometheus(h: const LatencyHist&, out: u8[>..]&) {
     format(out, h.name[..], "_sum ", h.sum_us, "\n", h.name[..], "_count ", h.count, "\n");
 }
 
+// ---------------------------------------------------------------------------
+// Compile-Time Typed `@ConfigProps` Binding, Profiles & W3C Trace Context
+// ---------------------------------------------------------------------------
+
+decorator ConfigProps(prefix: const u8[:]) on struct;
+decorator ConfigKey(key: const u8[:]) on field;
+decorator ConfigRequired() on field;
+
+fn cfg_append_upper(src: const u8[:], out: u8[>..]&) {
+    for c in src {
+        if c >= 'a' && c <= 'z' { out.push(c - 32); }
+        else { out.push(c); }
+    }
+}
+
+fn cfg_assign_field(raw: const u8[:], target: i64&) -> bool {
+    let v, ok = parse_int(trim(raw), 10);
+    if !ok { return false; }
+    target = v;
+    return true;
+}
+
+fn cfg_assign_field(raw: const u8[:], target: i32&) -> bool {
+    let v, ok = parse_int(trim(raw), 10);
+    if !ok || v < -2147483648 || v > 2147483647 { return false; }
+    target = v as! i32;
+    return true;
+}
+
+fn cfg_assign_field(raw: const u8[:], target: bool&) -> bool {
+    let s = trim(raw);
+    if s == "1" || cfg_eq_fold(s, "true") || cfg_eq_fold(s, "yes") || cfg_eq_fold(s, "on") {
+        target = true;
+        return true;
+    }
+    if s == "0" || cfg_eq_fold(s, "false") || cfg_eq_fold(s, "no") || cfg_eq_fold(s, "off") {
+        target = false;
+        return true;
+    }
+    return false;
+}
+
+fn cfg_assign_field(raw: const u8[:], target: u8[>..]&) -> bool {
+    target.clear();
+    target.append(raw);
+    return true;
+}
+
+fn cfg_assign_field<S>(raw: const u8[:], target: S&) -> bool {
+    if target.cap > 0 && raw.len > target.cap { return false; }
+    target.clear();
+    target.append(raw);
+    return true;
+}
+
+// Resolve active deployment profile (`KBOOT_PROFILE` -> `APP_ENV` -> `"dev"`).
+fn config_active_profile(cfg: const Config&, out: u8[>..]&) {
+    let start = out.len;
+    config_get(cfg, "KBOOT_PROFILE", "", out);
+    if out.len > start { return; }
+    config_get(cfg, "APP_ENV", "dev", out);
+}
+
+fn config_is_profile(cfg: const Config&, name: const u8[:]) -> bool {
+    var cur: u8[>..] = [];
+    config_active_profile(cfg, cur);
+    return cfg_eq_fold(trim(cur[..]), name);
+}
+
+// Compile-time zero-reflection typed configuration binding (`@ConfigProps("DB")` -> `DB_HOST`, `DB_PORT`, ...).
+// Collects every missing `@ConfigRequired` or unparseable key into `report` for fail-fast startup.
+fn config_bind_props<T>(cfg: const Config&, report: ConfigReport&, out: T&) -> bool {
+    let props_meta = decorator_metadata<ConfigProps, T>();
+    let prefix = props_meta.prefix;
+    var all_ok = true;
+    const for <N, A> in fields<T> {
+        var env_key: u8[>..] = [];
+        var has_custom = false;
+        const for <KN, KA, KM> in decorated<ConfigKey, T> {
+            const if KN == N {
+                env_key.append(KM.key);
+                has_custom = true;
+            }
+        }
+        if !has_custom {
+            if prefix.len > 0 {
+                cfg_append_upper(prefix[..], env_key);
+                env_key.push('_');
+            }
+            cfg_append_upper(N, env_key);
+        }
+        var is_req = false;
+        const for <RN, RA, RM> in decorated<ConfigRequired, T> {
+            const if RN == N { is_req = true; }
+        }
+        var raw: u8[>..] = [];
+        let found = env(env_key[..], raw) || config_lookup_local(cfg, env_key[..], raw);
+        if found && raw.len > 0 {
+            if !cfg_assign_field(raw[..], out.A) {
+                report.missing.push(clip_utf8(env_key[..], 63));
+                all_ok = false;
+            }
+        } else if is_req {
+            report.missing.push(clip_utf8(env_key[..], 63));
+            all_ok = false;
+        }
+    }
+    return all_ok;
+}
+
+fn bind_props<T>(cfg: const Config&, report: ConfigReport&, out: T&) -> bool {
+    return config_bind_props(cfg, report, out);
+}
+
+// W3C Trace Context Level 1 (`traceparent`: `00-<32hex>-<16hex>-<2hex>`).
+struct TraceContext {
+    trace_id: u8[..32] = "",
+    span_id: u8[..16] = "",
+    parent_span_id: u8[..16] = "",
+    sampled: bool = true,
+}
+
+checkfree fn w3c_is_lower_hex_nonzero(s: const u8[:]) -> bool {
+    guard s.len > 0 else { return false; }
+    var nonzero = false;
+    for i in 0..s.len {
+        let c = s[i];
+        let is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        guard is_hex else { return false; }
+        if c != '0' { nonzero = true; }
+    }
+    return nonzero;
+}
+
+checkfree fn w3c_hex_nibble(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0') as i32; }
+    if c >= 'a' && c <= 'f' { return (c - 'a' + 10) as i32; }
+    return -1;
+}
+
+// Parse a W3C Trace Context `traceparent` header strictly (55 bytes, rejects version `ff` and all-zero IDs).
+checkfree fn w3c_parse_traceparent(hdr: const u8[:], out: TraceContext&) -> bool {
+    guard hdr.len == 55 else { return false; }
+    guard hdr[2] == '-' && hdr[35] == '-' && hdr[52] == '-' else { return false; }
+    let v0 = w3c_hex_nibble(hdr[0]);
+    let v1 = w3c_hex_nibble(hdr[1]);
+    guard v0 >= 0 && v1 >= 0 && !(v0 == 15 && v1 == 15) else { return false; }
+    let tid = hdr[3..35];
+    let pid = hdr[36..52];
+    guard w3c_is_lower_hex_nonzero(tid) && w3c_is_lower_hex_nonzero(pid) else { return false; }
+    let f0 = w3c_hex_nibble(hdr[53]);
+    let f1 = w3c_hex_nibble(hdr[54]);
+    guard f0 >= 0 && f1 >= 0 else { return false; }
+    out.trace_id = tid;
+    out.span_id = pid;
+    out.parent_span_id = "";
+    out.sampled = ((f1 & 1) != 0);
+    return true;
+}
+
+fn w3c_format_traceparent(tc: const TraceContext&, out: u8[>..]&) {
+    out.append("00-");
+    out.append(tc.trace_id[..]);
+    out.push('-');
+    out.append(tc.span_id[..]);
+    out.append(if tc.sampled { "-01" } else { "-00" });
+}
+
+fn w3c_rand_hex(n_bytes: i64, out: u8[>..]&) {
+    let hex = "0123456789abcdef";
+    var raw: u8[16] = [0; 16];
+    let take = if n_bytes > 16 { 16 } else if n_bytes < 1 { 1 } else { n_bytes };
+    if !random_bytes(raw[..take]) {
+        let s1 = random_seed() ^ (clock_ns() as! u64);
+        let s2 = random_seed() ^ (time_ns() as! u64);
+        for i in 8 {
+            raw[i] = ((s1 >> ((i * 8) as u64)) & 0xFF) as! u8;
+            raw[8 + i] = ((s2 >> ((i * 8) as u64)) & 0xFF) as! u8;
+        }
+    }
+    var nonzero = false;
+    for i in take { if raw[i] != 0 { nonzero = true; } }
+    if !nonzero { raw[0] = 1; }
+    for i in take {
+        out.push(hex[(raw[i] >> 4) as i64]);
+        out.push(hex[(raw[i] & 0x0F) as i64]);
+    }
+}
+
+fn w3c_new_root_context(sampled: bool = true) -> TraceContext {
+    var tid: u8[>..] = [];
+    var sid: u8[>..] = [];
+    w3c_rand_hex(16, tid);
+    w3c_rand_hex(8, sid);
+    return TraceContext {
+        trace_id: tid[..32],
+        span_id: sid[..16],
+        parent_span_id: "",
+        sampled: sampled,
+    };
+}
+
+// Continue an inbound W3C `traceparent` (preserving `trace_id`, moving caller `span_id` to `parent_span_id`,
+// minting a fresh 64-bit `span_id`) or start a new root TraceContext when absent/invalid.
+fn w3c_child_context(incoming_traceparent: const u8[:]) -> TraceContext {
+    var parsed = TraceContext { .. };
+    if w3c_parse_traceparent(trim(incoming_traceparent), parsed) {
+        var sid: u8[>..] = [];
+        w3c_rand_hex(8, sid);
+        return TraceContext {
+            trace_id: parsed.trace_id,
+            span_id: sid[..16],
+            parent_span_id: parsed.span_id,
+            sampled: parsed.sampled,
+        };
+    }
+    return w3c_new_root_context(true);
+}
+
 // KObserve consumer lag evaluator: returns true and formats alert JSON when `latest_offset - committed_offset >= threshold`.
 fn obs_check_lag_alert(service: const u8[:], topic: const u8[:], latest_offset: i64,
                        committed_offset: i64, threshold: i64, alert_json_out: u8[>..]&) -> bool {

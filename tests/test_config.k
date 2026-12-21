@@ -12,6 +12,17 @@ fn traced_sync_add(a: i64, b: i64) -> i64 {
     return a + b;
 }
 
+@kboot_config::ConfigProps("DB")
+struct DbPropsTest {
+    @kboot_config::ConfigRequired
+    host: u8[..63] = "localhost",
+    port: i32 = 5432,
+    pool_max: i64 = 8,
+    ssl: bool = false,
+    @kboot_config::ConfigKey("CUSTOM_DB_NAME")
+    database: u8[..63] = "app",
+}
+
 fn main() {
     var cfg = kboot_config::Config { .. };
     let sample = """
@@ -309,6 +320,39 @@ fn main() {
     assert(traced_async_add(20, 22).join() == 42);
     assert(traced_sync_add(10, 5) == 15);
     assert(kboot_config::trace_get_call_count() == t_before + 2);
+
+    // Compile-time `@ConfigProps` typed binding, profiles & W3C Trace Context (`traceparent`)
+    var pcfg = kboot_config::Config { .. };
+    pcfg.set("DB_HOST", "pg.internal")
+        .set("DB_PORT", "5433")
+        .set("DB_POOL_MAX", "32")
+        .set("DB_SSL", "true")
+        .set("CUSTOM_DB_NAME", "kense_prod")
+        .set("KBOOT_PROFILE", "prod");
+    assert(kboot_config::config_is_profile(pcfg, "prod"));
+    var dprops = DbPropsTest { .. };
+    var prep = kboot_config::ConfigReport { .. };
+    assert(pcfg.bind_props(prep, dprops) && prep.ok());
+    assert(dprops.host[..] == "pg.internal" && dprops.port == 5433 && dprops.pool_max == 32 && dprops.ssl && dprops.database[..] == "kense_prod");
+
+    // Missing `@ConfigRequired` field fails fast into ConfigReport
+    var bad_cfg = kboot_config::Config { .. };
+    var bad_props = DbPropsTest { .. };
+    var bad_rep = kboot_config::ConfigReport { .. };
+    assert(!bad_cfg.bind_props(bad_rep, bad_props) && !bad_rep.ok());
+
+    // W3C Trace Context Level 1 (`traceparent`) parsing, rejection of invalid IDs, and child span creation
+    let valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    var tc = kboot_config::TraceContext { .. };
+    assert(kboot_config::w3c_parse_traceparent(valid_tp, tc));
+    assert(tc.trace_id[..] == "4bf92f3577b34da6a3ce929d0e0e4736" && tc.span_id[..] == "00f067aa0ba902b7" && tc.sampled);
+    assert(!kboot_config::w3c_parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01", tc));
+    assert(!kboot_config::w3c_parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", tc));
+    let child_tc = kboot_config::w3c_child_context(valid_tp);
+    assert(child_tc.trace_id[..] == tc.trace_id[..] && child_tc.parent_span_id[..] == tc.span_id[..] && child_tc.span_id[..] != tc.span_id[..]);
+    var tp_out: u8[>..] = [];
+    kboot_config::w3c_format_traceparent(child_tc, tp_out);
+    assert(tp_out.len == 55 && starts_with(tp_out[..], "00-4bf92f3577b34da6a3ce929d0e0e4736-"));
 
     print("kboot_config tests passed");
 }
